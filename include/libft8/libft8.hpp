@@ -193,6 +193,9 @@ public:
     bool send_free_text(std::string_view text);
     // Test a missing reply during a QSO while still publishing all RX decodes.
     void set_ignore_qso_replies(bool ignore) noexcept;
+    // Publish RX decodes from local transmit slots without using them for automatic QSOs.
+    // Enable only when the radio supplies receive audio during TX. Disabled by default.
+    void set_decode_during_tx(bool enabled) noexcept;
     bool report_radio(RadioReport report);
     std::vector<RadioAction> take_radio_actions();
     std::vector<Event> take_events();

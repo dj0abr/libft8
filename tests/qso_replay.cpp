@@ -324,6 +324,30 @@ void free_text(ft8::Mode mode)
     check(!std::filesystem::exists(run.temp.path / "qso.adi"), "Free text must not enter the QSO log");
 }
 
+void decode_transmit_slot()
+{
+    Replay run(ft8::Mode::FT4);
+    run.engine->set_decode_during_tx(true);
+    run.arm();
+    run.set_auto(ft8::AutoMode::AnswerCQ);
+    check(run.engine->send_free_text("TNX 73"), "enqueue full-duplex test transmission");
+    run.await_event([](const auto& event) {
+        return event.state == ft8::State::SendingFreeText;
+    }, "full-duplex test transmission scheduled");
+    run.tx(1, ft8::Kind::Text);
+
+    // FT4 delivers its decode after the one-shot transmission has completed.
+    run.rx(1, "TNX 73", "CQ W9XYZ EN50");
+    ft8::Command tune{Type::SetTxFrequency};
+    tune.tx_hz = 1500;
+    tune.request_id = 19;
+    check(run.engine->command(tune), "enqueue idle TX frequency change");
+    run.await_event([](const auto& event) {
+        return event.type == EventType::CommandApplied && event.request_id == 19;
+    }, "idle after decoding the transmit slot");
+    check(!run.engine->take_events_with_timing().second, "Auto CQ reply from a local transmit slot");
+}
+
 void direct_answer(ft8::Mode mode, std::string_view incoming, bool has_report)
 {
     Replay run(mode, "DJ0ABR");
@@ -866,6 +890,8 @@ try {
     }
     for (auto mode : {ft8::Mode::FT4, ft8::Mode::FT8}) logged_auto_reply(mode);
     std::cout << "ADIF and auto-answer filtering across restart and expiry passed in both modes\n";
+    decode_transmit_slot();
+    std::cout << "Full-duplex decoding published the transmit slot without triggering an automatic reply\n";
     ft8_ack_replaces_retry();
     ft8_late_ack_same_slot();
     ft8_ack_during_retry();

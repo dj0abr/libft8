@@ -2,6 +2,7 @@
 #include "detail.hpp"
 #include "logbook.hpp"
 
+#include <array>
 #include <condition_variable>
 #include <cmath>
 #include <cstdio>
@@ -122,11 +123,14 @@ struct Transceiver::Impl {
     bool armed = false;
     AutoMode automatic = AutoMode::Off;
     std::atomic<bool> ignore_qso_replies{false};
+    std::atomic<bool> decode_during_tx{false};
     std::optional<Qso> qso;
     std::optional<Playback> scheduled;
     std::shared_ptr<const Encoded> current_frame;
     bool handed_off = false;
     bool audio_started = false;
+    // Remember confirmed transmit slots for decodes that arrive after TX finishes.
+    std::array<Time, 2> last_tx_slots{Time::min(), Time::min()};
     std::uint64_t next_id = 0;
     std::uint64_t generation = 1;
     std::atomic<bool> stop_decode = false;
@@ -453,6 +457,7 @@ struct Transceiver::Impl {
                 automatic = AutoMode::Off;
                 finish(Outcome::Aborted, "Mode changed");
                 mode = cmd.mode;
+                last_tx_slots.fill(Time::min());
                 flush_rx();
             }
             break;
@@ -538,7 +543,8 @@ struct Transceiver::Impl {
         event.rx = row;
         publish(std::move(event));
 
-        if (!armed || message.source.empty() || message.source == config.callsign ||
+        if (!armed || row.slot == last_tx_slots[parity(mode, row.slot)] ||
+            message.source.empty() || message.source == config.callsign ||
             !std::isfinite(row.frequency_hz) || row.frequency_hz < 100.f || row.frequency_hz > 5200.f ||
             (row.ap != 0 && row.quality < 0.17f)) return;
         const auto next = row.slot + slot_duration(mode);
@@ -655,6 +661,7 @@ struct Transceiver::Impl {
                 return;
             }
             audio_started = true;
+            last_tx_slots[parity(mode, scheduled->slot)] = scheduled->slot;
             if (qso && !qso->peer.empty() && !qso->contact.start) qso->contact.start = report.audio_start;
             Event event(Event::Type::Tx);
             event.utc = scheduled->slot;
@@ -768,6 +775,7 @@ struct Transceiver::Impl {
     {
         const auto period = slot_duration(mode);
         const auto slot_samples = sample_index(Time(period));
+        const bool receive_during_tx = decode_during_tx.load(std::memory_order_relaxed);
         auto first = block.first;
         std::size_t used = 0;
         while (used < block.samples.size()) {
@@ -775,9 +783,10 @@ struct Transceiver::Impl {
             const auto offset = first - sample_index(slot);
             const auto count = static_cast<std::size_t>(std::min<std::int64_t>(slot_samples - offset,
                 static_cast<std::int64_t>(block.samples.size() - used)));
+            const bool tx_slot = (scheduled && handed_off && scheduled->slot == slot) ||
+                                 (qso && qso->last_sent == slot);
             if (slot >= rx_slot && slot + period + 2s >= now && slot <= now + 1s &&
-                !(scheduled && handed_off && scheduled->slot == slot) &&
-                !(qso && qso->last_sent == slot)) {
+                (receive_during_tx || !tx_slot)) {
                 if (rx_slot != slot) {
                     rx_slot = slot;
                     rx_offset = 0;
@@ -923,6 +932,7 @@ struct Transceiver::Impl {
                 armed = false;
                 automatic = AutoMode::Off;
                 finish(Outcome::ClockChanged, "UTC clock changed");
+                last_tx_slots.fill(Time::min());
                 flush_rx();
             }
             last_wall = now;
@@ -1023,6 +1033,11 @@ bool Transceiver::send_free_text(std::string_view text)
 void Transceiver::set_ignore_qso_replies(bool ignore) noexcept
 {
     impl_->ignore_qso_replies.store(ignore);
+}
+
+void Transceiver::set_decode_during_tx(bool enabled) noexcept
+{
+    impl_->decode_during_tx.store(enabled, std::memory_order_relaxed);
 }
 
 bool Transceiver::report_radio(RadioReport report)

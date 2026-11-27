@@ -66,6 +66,7 @@ clock to be synchronized to UTC.
 | `SetMode`, `SetTxFrequency` | Set `mode` or `tx_hz` to change the operating mode or TX audio frequency. Changing modes ends the current QSO. Change the audio frequency between QSOs. |
 | `SetDialFrequency` | Set `dial_frequency_hz` to the actual RF dial frequency in Hz for the next QSO. Use `0` if the frequency is unknown. Optionally update `rx_dial_frequency_hz` in the same command. |
 | `set_ignore_qso_replies(bool)` | Enable or disable timeout testing. RX events remain visible. |
+| `set_decode_during_tx(bool)` | Enable RX decoding in local transmit slots on full-duplex radios. Keep submitting timestamped RX audio while transmitting. These results arrive as ordinary `Rx` events with SNR. Automatic QSO processing uses the receive slots. The option defaults to off. |
 | `take_events()` | Read RX, TX, state changes, QSO completion, and errors. A `Finished` event reports the result in `outcome`, such as `Timeout`. `CommandRejected`, `SlotMissed`, and `Radio` events provide information in `detail`. |
 | `take_events_with_timing()` | Drain the same events and read the latest TX timing snapshot. `audio_start` is the planned UTC audio start when `planned` is true, or the earliest possible start while waiting for a reply. The timing is absent during TX and when no transmission is pending. |
 
