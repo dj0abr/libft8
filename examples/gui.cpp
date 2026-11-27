@@ -367,7 +367,7 @@ struct Window : QWidget {
                 frequency.setEnabled(event.state == ft8::State::Receiving);
                 dial_frequency.setEnabled(event.state == ft8::State::Receiving);
                 refresh_buttons();
-            } else if (!event.detail.empty()) {
+            } else if (event.type != ft8::Event::Type::SlotMissed && !event.detail.empty()) {
                 notice.setText(QString::fromStdString(event.detail));
             }
         }
