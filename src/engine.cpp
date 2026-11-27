@@ -63,7 +63,6 @@ struct Qso {
     unsigned attempts = 0;
     bool waiting = false;
     bool final_message = false;
-    std::string payload;
     detail::Contact contact;
     std::optional<Decode> reply_after_tx{};
 };
@@ -328,13 +327,12 @@ struct Transceiver::Impl {
         note(Event::Type::StateChanged);
     }
 
-    void send(State state, std::string payload, Time slot,
+    void send(State state, std::string_view payload, Time slot,
               QsoTransmission transmission = QsoTransmission::Initial)
     {
         auto frame = std::make_shared<const Encoded>(encode(mode, payload,
             static_cast<float>(qso->tx_hz), config.callsign, qso->peer));
         qso->state = state;
-        qso->payload = std::move(payload);
         qso->attempts = 0;
         qso->final_message = transmission == QsoTransmission::FinalReply;
         current_frame = std::move(frame);
@@ -354,7 +352,7 @@ struct Transceiver::Impl {
         }
 
         qso = Qso{State::CallingCQ, parity(mode, slot), {}, {}, tx_hz,
-                  now + seconds(config.qso_timeout_seconds), {}, 0, false, false, {}, {}};
+                  now + seconds(config.qso_timeout_seconds), {}, 0, false, false, {}};
         qso->contact.dial_frequency_hz = dial_frequency_hz;
         send(State::CallingCQ, payload, slot);
     }
@@ -370,6 +368,16 @@ struct Transceiver::Impl {
             (message.kind == Kind::Calls || message.kind == Kind::Locator || message.kind == Kind::Report);
     }
 
+    void answer_direct_call(const Decode& row, std::string calls, Time slot)
+    {
+        const bool has_report = row.message.kind == Kind::Report;
+        send(has_report ? State::WaitingForAcknowledgment : State::WaitingForRogerReport,
+             std::move(calls) + (has_report ? " R" : " ") + format_report(row.snr_db), slot,
+             QsoTransmission::Reply);
+        qso->contact.start = row.slot;
+        if (has_report) qso->contact.received = row.message.value;
+    }
+
     void start_qso(std::string peer, const std::optional<Decode>& selected,
                    std::optional<unsigned> wanted, Time now)
     {
@@ -381,20 +389,15 @@ struct Transceiver::Impl {
         const int frequency = config.reply_on_rx_frequency && rx_hz
             ? std::clamp(static_cast<int>(std::lround(*rx_hz)), 200, 4900) : tx_hz;
         qso = Qso{State::WaitingForReport, active_parity, std::move(peer), rx_hz, frequency,
-                  now + seconds(config.qso_timeout_seconds), {}, 0, false, false, {}, {}};
+                  now + seconds(config.qso_timeout_seconds), {}, 0, false, false, {}};
         qso->contact.dial_frequency_hz = dial_frequency_hz;
         if (selected && (selected->message.kind == Kind::CQ || selected->message.kind == Kind::Locator) &&
             detail::locator_valid(selected->message.value))
             qso->contact.locator = selected->message.value;
-        const std::string calls = qso->peer + " " + config.callsign;
+        std::string calls = qso->peer + " " + config.callsign;
         try {
             if (selected && is_direct_call(selected->message)) {
-                const bool has_report = selected->message.kind == Kind::Report;
-                send(has_report ? State::WaitingForAcknowledgment : State::WaitingForRogerReport,
-                     calls + (has_report ? " R" : " ") + format_report(selected->snr_db), slot,
-                     QsoTransmission::Reply);
-                qso->contact.start = selected->slot;
-                if (has_report) qso->contact.received = selected->message.value;
+                answer_direct_call(*selected, std::move(calls), slot);
             } else {
                 // Introduce an own special call in full before using its hash in reports.
                 send(State::WaitingForReport, detail::standard_callsign(config.callsign)
@@ -572,12 +575,8 @@ struct Transceiver::Impl {
             qso->peer = message.source;
             qso->rx_hz = row.frequency_hz;
             try {
-                send(kind == Kind::Report ? State::WaitingForAcknowledgment : State::WaitingForRogerReport,
-                     qso->peer + " " + config.callsign + (kind == Kind::Report ? " R" : " ") +
-                         format_report(row.snr_db), slot, QsoTransmission::Reply);
-                qso->contact.start = row.slot;
+                answer_direct_call(row, qso->peer + " " + config.callsign, slot);
                 if (kind == Kind::Locator) qso->contact.locator = message.value;
-                if (kind == Kind::Report) qso->contact.received = message.value;
             } catch (...) {
                 qso->peer.clear();
                 qso->rx_hz.reset();

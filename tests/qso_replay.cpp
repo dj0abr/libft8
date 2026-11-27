@@ -223,19 +223,36 @@ struct Replay {
     }
 };
 
-void calling(ft8::Mode mode)
+void calling(ft8::Mode mode, bool receives_report)
 {
     Replay run(mode);
     run.arm();
     run.set_auto(ft8::AutoMode::CallCQ);
     run.await_event([](const auto& e) { return e.state == ft8::State::CallingCQ; }, "CQ state");
     run.tx(0, ft8::Kind::CQ);
-    run.rx(1, "K1ABC W9XYZ EN50");
-    run.tx(2, ft8::Kind::Report);
-    run.rx(3, "K1ABC W9XYZ R-12");
-    run.tx(4, ft8::Kind::RR73);
-    run.rx(5, "K1ABC W9XYZ 73");
-    run.finished(ft8::Outcome::Completed);
+    const auto received = run.rx(1, receives_report ? "K1ABC W9XYZ -12" : "K1ABC W9XYZ EN50");
+    const auto reply = run.tx(2, receives_report ? ft8::Kind::RogerReport : ft8::Kind::Report);
+    const auto sent_report = reply.value.substr(receives_report ? 1 : 0);
+    check(reply.destination == "W9XYZ" && std::stoi(sent_report) == std::clamp(received.snr_db, -26, 49),
+          "CQ reply must address the caller and report the received SNR");
+    if (receives_report) {
+        run.rx(3, "K1ABC W9XYZ RR73");
+        run.tx(4, ft8::Kind::SignOff);
+    } else {
+        run.rx(3, "K1ABC W9XYZ R-12");
+        run.tx(4, ft8::Kind::RR73);
+        run.rx(5, "K1ABC W9XYZ 73");
+        run.finished(ft8::Outcome::Completed);
+    }
+    run.await_event([](const auto& e) { return e.type == EventType::LogSaved; }, "CQ QSO logged");
+    std::ifstream input(run.temp.path / "qso.adi");
+    const std::string adif{std::istreambuf_iterator<char>(input), {}};
+    check(adif.find(mode == ft8::Mode::FT4 ? "<TIME_ON:6>120007" : "<TIME_ON:6>120015") != std::string::npos,
+          "CQ QSO must start at the caller's RX slot");
+    check(adif.find("<RST_SENT:3>" + sent_report) != std::string::npos &&
+          adif.find("<RST_RCVD:3>-12") != std::string::npos, "Missing CQ QSO reports");
+    check((adif.find("<GRIDSQUARE:4>EN50") != std::string::npos) == !receives_report,
+          "CQ QSO must log a locator only when received");
 }
 
 void answering(ft8::Mode mode)
@@ -773,7 +790,8 @@ int main()
 try {
     for (auto mode : {ft8::Mode::FT4, ft8::Mode::FT8}) {
         manual_cq(mode);
-        calling(mode);
+        calling(mode, false);
+        calling(mode, true);
         answering(mode);
         direct_answer(mode, "DJ0ABR DL1ABC", false);
         direct_answer(mode, "DJ0ABR DL1ABC JO43", false);
