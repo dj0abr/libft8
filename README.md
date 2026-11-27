@@ -1,131 +1,131 @@
 # libft8
 
-C++20-Bibliothek für FT4 und FT8 unter Linux. Sie verarbeitet UTC-synchrones
-Mono-Audio mit 12 000 Samples/s, dekodiert und kodiert WSJT-X-kompatible
-Nachrichten und steuert Standard-QSOs in beiden Rollen. Das Qt-Testprogramm
-bindet eine Soundkarte und bei Bedarf eine serielle PTT an.
+libft8 is a C++20 library for FT4 and FT8 on Linux. It takes UTC-aligned
+mono audio at 12,000 samples per second, decodes and encodes WSJT-X-compatible
+messages, and handles standard QSOs in both roles. The Qt test application
+connects to a sound card and supports optional serial PTT.
 
-## Build und Start
+## Build and run
 
 ```bash
-cd /Daten/funk/ft8/libft8
+git clone https://github.com/dj0abr/libft8.git
+cd libft8
 ./prepare.sh
 ./build_ft8.sh
 ./build.sh
 cp -n config.example.json config.json
 ```
 
-`prepare.sh` installiert die Debian-/Ubuntu-Pakete per apt und benötigt
-Administratorrechte. Der Build verwendet die mitgelieferten Quellen und
-benötigt keinen WSJT-X-Download. `build_ft8.sh` baut die Bibliothek, führt
-die Tests aus und installiert Header, Bibliothek und CMake-Paket nach
-`build/install/`. `build.sh` baut zusätzlich die Beispiele gegen dieses
-installierte Paket und prüft sie. `LIBFT8_BUILD_ROOT` erlaubt einen anderen
-Build-Pfad.
+`prepare.sh` installs the Debian or Ubuntu dependencies with apt and requires
+administrator privileges. The build uses the bundled sources and requires no
+separate WSJT-X download. `build_ft8.sh` builds the library, runs the tests,
+and installs the headers, library, and CMake package in `build/install/`.
+`build.sh` builds and tests the examples against the installed package.
+Set `LIBFT8_BUILD_ROOT` to use a different build directory.
 
-In `config.json` das eigene Rufzeichen und den eigenen Maidenhead-Locator
-eintragen. Die Werte in `config.example.json` dienen nur den Beispielen.
+Set your callsign and Maidenhead locator in `config.json`. The values in
+`config.example.json` are for the examples.
 
 ```bash
 ./build/examples/ft8-example
 ./build/examples/ft8-test-gui config.json
 ```
 
-Im GUI den Audio-Eingang und -Ausgang wählen und **Audio starten** drücken.
-Der Eingang wird bei verfügbarer Unterstützung mit 48 kHz geöffnet. Der
-Adapter rechnet das Signal mit Antialiasing auf 12 kHz Mono um und konvertiert
-das Sendeaudio zur Rate des Ausgabegeräts. Die Tabelle zeigt UTC-Slotzeit,
-Richtung, SNR, Zeitdifferenz, Audiooffset, Rufe und Nachrichtentyp. SNR und
-DT sind Empfangsmesswerte.
+Select the input and output devices in the Qt test GUI and click **Audio
+starten** (Start audio). The input opens at 48 kHz when supported. The adapter
+uses antialiasing to resample the input to 12 kHz mono and converts transmit
+audio to the output device's sample rate. The table shows the UTC slot time,
+direction, SNR, time offset, audio frequency, callsigns, and message type.
+SNR and DT are measured on receive.
 
-Mit leerem Feld **Serielle PTT** spielt das Programm Sendeaudio ab und
-simuliert PTT. Für eine passende serielle PTT-Schaltung den Gerätepfad
-(z. B. `/dev/ttyUSB0`) und RTS oder DTR wählen. Das GUI schaltet die Leitung
-über Linux-ioctl und begrenzt die PTT-Dauer mit einer eigenen monotonen Uhr.
-Mit **TX freigeben** wird die Zeile **Automatik** bedienbar. **CQ- und
-Direktanrufe beantworten** wählt den ersten geeigneten CQ-Ruf oder direkten
-Anruf an das eigene Rufzeichen und führt mit dieser Station das QSO. **Selbst CQ
-rufen** aktiviert den automatischen CQ-Ruf. Ein Doppelklick auf einen
-aktuellen Decode übernimmt Rufzeichen und Slot für ein manuelles QSO.
-**QSO abbrechen** beendet Audio und PTT und schaltet die Automatik aus.
+Leave **Serielle PTT** (Serial PTT) empty to play transmit audio with simulated
+PTT. To use a compatible serial PTT interface, enter its device path, such as
+`/dev/ttyUSB0`, and select RTS or DTR. The GUI switches the line with Linux
+`ioctl` and limits PTT duration using its own monotonic clock.
 
-Für einen Timeout-Test **Antworten der Gegenstation verwerfen** aktivieren
-und ein QSO starten. Empfangene Antworten bleiben in der RX-Tabelle
-sichtbar. Die QSO-Steuerung behandelt sie wie ausgebliebene Antworten.
-Die Checkbox ist beim Programmstart aus.
+Select **TX freigeben** (Arm TX) to enable the **Automatik** (Automatic mode)
+controls. **CQ- und Direktanrufe beantworten** (Answer CQ and direct calls)
+picks the first eligible CQ or direct call to your callsign and runs a QSO
+with that station. **Selbst CQ rufen** (Call CQ) calls CQ automatically.
+Double-click a recent decode to use its callsign and slot for a manual QSO.
+**QSO abbrechen** (Abort QSO) stops audio, releases PTT, and switches off
+automatic operation.
 
-Für präzises Slot-Timing braucht der Rechner synchronisierte UTC. Qt und
-das Audiogerät puffern Daten. Die getrennten RX-/TX-Latenzwerte im GUI werden
-für Zeitstempel und Wiedergabe verwendet und starten bei jeweils 30 ms.
-Sie müssen für Funkbetrieb zur tatsächlich verwendeten Audiokette passen.
-Der im GUI angezeigte Startzeitpunkt ist eine Schätzung aus der Latenz.
-Bei aktivierter serieller PTT muss das Funkgerät einen zur Schnittstelle
-passenden PTT-Eingang haben.
+To test a timeout, select **Antworten der Gegenstation verwerfen** (Ignore
+replies from the other station) and start a QSO. Received replies still appear
+in the RX table, while the QSO controller ignores them. The checkbox is off
+at startup.
 
-Im Feld **Freitext** kann bei freigegebenem TX eine Nachricht für den nächsten
-Sendeslot eingereiht werden. Erlaubt sind bis zu 13 Zeichen aus `A–Z`,
-`0–9`, Leerzeichen und `+ - . / ?`. **Einmal senden** plant genau eine
-Aussendung. Während eines laufenden QSOs ist diese Funktion gesperrt.
-[Freitext über die C++-API](INTEGRATION.md#freitext-senden)
+Accurate slot timing requires the computer's clock to be synchronized to
+UTC. Qt and the audio device buffer data. The GUI uses separate RX and TX
+latency settings for timestamping and playback, both initially set to 30 ms.
+Set them to match the audio setup used on the air. The displayed start time
+is estimated from the latency setting. With serial PTT enabled, the radio
+must have a PTT input compatible with the interface.
 
-## Einbindung in ein C++-Projekt
+With TX armed, enter a message in **Freitext** (Free text) to queue it for the
+next transmit slot. Messages can contain up to 13 characters drawn from
+`A–Z`, `0–9`, spaces, and `+ - . / ?`. **Einmal senden** (Send once)
+schedules a single transmission. This control is disabled during a QSO.
+[Sending free text through the C++ API](INTEGRATION.md#send-free-text)
 
-Der [Integrationsleitfaden](INTEGRATION.md) enthält das CMake-Beispiel, die
-Audio- und Ereignisformate sowie die Schnittstellen für Funkgerät und GUI.
+## Integrate with a C++ project
 
-## Zeitverhalten und QSO
+The [integration guide](INTEGRATION.md) covers CMake, audio and event
+formats, and the interfaces for the radio adapter and GUI.
 
-FT8 verarbeitet die vorhandenen Samples in Stufen bei 11,808, 13,536 und
-14,400 Sekunden. Bei `decode_depth: 1` nutzt WSJT-X nur den letzten Lauf. FT4 startet bei 6,048 Sekunden. Treffer werden während
-des Decoderlaufs verarbeitet. Der Sender hat einen getrennten WSJT-X-Zustand,
-damit die Antwort parallel zur restlichen Dekodierung vorbereitet werden
-kann. Bei zu spätem Start meldet die Bibliothek den verpassten Slot.
-Die konfigurierbare Verspätung ist standardmäßig auf 180 ms für FT8 und
-100 ms für FT4 begrenzt. Diese Werte sind Ausgangswerte für Messungen an
-der jeweils verwendeten Audiokette.
+## Slot timing and QSOs
 
-Der Standard-QSO-Automat sendet Initialversuch plus bis zu drei
-Wiederholungen, zählt nur vom Adapter bestätigte Sendungen und beendet
-den Einzelversuch nach dem anschließenden erfolglosen Empfangsslot.
-Die Automatik kann anschließend ein neues QSO beginnen. Die Bibliothek
-verarbeitet jeweils ein QSO pro Funkgerät. Umfang des Automaten ist der
-Standard-Austausch; Contest- und Fox/Hound-Nachrichten bleiben außerhalb
-der QSO-Steuerung.
+FT8 processes the available samples in stages at 11.808, 13.536, and
+14.400 seconds into the slot. With `decode_depth: 1`, WSJT-X runs only the
+final stage. FT4 decoding starts at 6.048 seconds. The library processes
+decodes as they become available. The transmitter has its own WSJT-X state
+so it can prepare a reply while decoding continues. If the transmission
+cannot start in time, the library reports a missed slot. By default, the
+maximum start delay is 180 ms for FT8 and 100 ms for FT4. Use these values as
+a starting point when measuring your audio setup.
 
-## Logbuch
+The standard QSO state machine sends an initial transmission and up to three
+retries. It counts only transmissions confirmed by the radio adapter and
+ends the QSO if the receive slot after the final attempt yields no reply.
+Automatic operation can then start a new QSO. The library handles one QSO
+per radio at a time. The state machine covers the standard exchange. Contest
+and Fox/Hound messages are outside its scope.
 
-Abgeschlossene QSOs werden in `libft8.adi` neben der Konfigurationsdatei
-gespeichert. Beim automatischen Beantworten von CQ überspringt libft8
-Stationen, mit denen in den letzten 72 Stunden ein QSO abgeschlossen wurde.
-Für einen vollständigen Logeintrag die tatsächliche **Dial-Frequenz (MHz)**
-im GUI oder `dial_frequency_hz` in der Konfiguration setzen. Mit einem
-QRZ-Logbuchschlüssel in `qrz_api_key` wird der Eintrag zusätzlich hochgeladen.
-[Logbuch-Einstellungen und Ereignisse](INTEGRATION.md#adif-und-qrz-logbuch)
+## Logbook
 
-## Sonderrufzeichen
+Completed QSOs are saved to `libft8.adi` next to the configuration file.
+When answering CQ automatically, libft8 skips stations it has worked in
+the past 72 hours. For a complete log entry, set the actual dial frequency
+in **Dial-Frequenz (MHz)** (Dial frequency) in the GUI or set
+`dial_frequency_hz` in the configuration. If `qrz_api_key` contains a QRZ
+Logbook API key, libft8 also uploads the entry.
+[Logbook settings and events](INTEGRATION.md#adif-and-qrz-logbook)
 
-Für Sonderrufzeichen wie `YW18FIFA` und zusammengesetzte Rufzeichen wie
-`PJ4/K1ABC` verwendet FT4/FT8 die 77-Bit-Nachrichtenformate von WSJT-X.
-Das Rufzeichen kann in der JSON-Konfiguration und beim gezielten Anruf
-ohne spitze Klammern eingetragen werden.
+## Nonstandard callsigns
 
-Ein CQ des Sonderrufzeichens sendet das vollständige Rufzeichen. Bei
-Rapporten erscheint der Sonderruf als Hash, zum Beispiel
-`W9XYZ <YW18FIFA> R-12`. Zur Vorstellung beim Antworten auf CQ und bei
-Abschlussmeldungen kann das Sonderrufzeichen ausgeschrieben werden,
-beispielsweise in `<W9XYZ> YW18FIFA RR73`. Die Klammern markieren
-jeweils das gehashte Rufzeichen. Bei einem CQ mit Sonderrufzeichen
-entfällt der Locator entsprechend dem Nachrichtenformat.
+FT4 and FT8 use the WSJT-X 77-bit message formats for nonstandard callsigns
+such as `YW18FIFA` and compound callsigns such as `PJ4/K1ABC`. Enter the
+callsign without angle brackets in the JSON configuration or when calling
+a station manually.
 
-Die originale WSJT-X-Tabelle lernt vollständig empfangene Rufzeichen
-im laufenden Prozess. Der Decoder verwendet zusätzlich das eigene
-Rufzeichen und den gewählten QSO-Partner als Kontext. Ein unbekannter
-Hash bleibt im Nachrichtentext als `<...>` sichtbar und löst ohne
-aufgelöstes Rufzeichen keine automatische Antwort aus. Ein
-Standard-QSO mit Sonderrufzeichen braucht auf der Gegenseite ein
-Standardrufzeichen. [WSJT-X User Guide](https://wsjtx.github.io/wsjtx/guide-full.html#COMP-CALL)
+A CQ from a station with a nonstandard callsign includes the full callsign.
+Signal reports can carry the nonstandard callsign as a hash, as in
+`W9XYZ <YW18FIFA> R-12`. A station can send its full
+nonstandard callsign when answering CQ or closing a QSO, for example in
+`<W9XYZ> YW18FIFA RR73`. Angle brackets mark the callsign sent as a hash.
+The message format omits the grid locator from CQ calls with a nonstandard
+callsign.
 
-## Tests und Herkunft
+The WSJT-X callsign table learns full callsigns as they are received.
+The decoder also uses your own
+callsign and the selected QSO partner as context. An unknown hash appears
+as `<...>` in the message text. An automatic reply requires a resolved
+callsign. A standard QSO with a nonstandard callsign requires the other
+station to use a standard callsign.
+[WSJT-X User Guide](https://wsjtx.github.io/wsjtx/guide-full.html#COMP-CALL)
+
+## Tests and upstream sources
 
 ```bash
 ./build/examples/ft8-example --self-test tests/data
@@ -133,17 +133,15 @@ Standardrufzeichen. [WSJT-X User Guide](https://wsjtx.github.io/wsjtx/guide-full
 ./build/examples/ft8-example --encode FT8 "CQ K1ABC FN42" /tmp/260101_120000.wav
 ```
 
-Die Tests prüfen die beiden WSJT-X-Aufnahmen, FT4-/FT8-Codec-Loopback,
-QSOs in beiden Rollen mit simuliertem Funkgerät, Antworten im unmittelbar
-folgenden Slot, Abbruch, drei Wiederholungen, Qt-Start ohne Display und
-48-kHz-Resampling. Die QSO-Tests spielen auch Sonderrufzeichen durch und
-prüfen, wie unbekannte 12- und 22-Bit-Hashes durch Empfang des vollständigen
-Rufzeichens aufgelöst werden. Die Beispielanwendung bindet die Bibliothek über das
-installierte CMake-Paket ein.
+The tests cover both WSJT-X recordings, FT4 and FT8 codec loopback, QSOs
+in both roles with a simulated radio, replies in the very next slot,
+cancellation, three retries, Qt startup without a display, and 48 kHz
+resampling. The QSO tests also exercise nonstandard callsigns and check
+that receiving the full callsign resolves unknown 12-bit and 22-bit hashes.
+The example application links against the installed CMake package.
 
-Quelle ist [WSJT-X v3.0.2](https://github.com/WSJTX/wsjtx/tree/ccdfaf3c1c109010d15399674ce278167cfde848).
-[UPSTREAM.json](vendor/wsjtx/UPSTREAM.json) enthält Quellpfade und Prüfsummen.
-[cmake/Wsjtx.cmake](cmake/Wsjtx.cmake) erzeugt die angepassten Kopien im
-Build-Verzeichnis. Der übernommene Code, die Bibliothek und die Beispiele
-stehen unter [GPLv3](COPYING).
-
+The codec sources come from [WSJT-X v3.0.2](https://github.com/WSJTX/wsjtx/tree/ccdfaf3c1c109010d15399674ce278167cfde848).
+[UPSTREAM.json](vendor/wsjtx/UPSTREAM.json) lists source paths and checksums.
+[cmake/Wsjtx.cmake](cmake/Wsjtx.cmake) generates the adapted copies in the
+build directory. The bundled sources, library, and examples are licensed
+under the [GPLv3](COPYING).

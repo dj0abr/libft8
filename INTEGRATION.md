@@ -1,27 +1,35 @@
-# libft8 in C++ integrieren
+# Integrating libft8 into a C++ application
 
-`libft8` ist eine C++20-Bibliothek für FT4 und FT8 unter Linux. `encode()` und `decode()` verarbeiten einzelne Nachrichten oder Empfangsslots. `Transceiver` ergänzt Slotplanung, PTT-Aufträge und den automatischen QSO-Ablauf. Die Anwendung bindet das Funkgerät an.
+`libft8` is a C++20 library for FT4 and FT8 on Linux. Use `encode()` to
+encode a message and `decode()` to decode a receive slot. `Transceiver`
+adds slot scheduling, PTT requests, and automatic QSO sequencing. The
+application provides the radio adapter.
 
-## Installation und CMake
+## Installation and CMake
 
-Das Projekt liegt in `/Daten/funk/ft8/libft8`. Bei Bedarf installiert `./prepare.sh` die Build-Abhängigkeiten. `./build_ft8.sh` erzeugt die Installation unter `build/install/`. Darin liegen `lib/libft8.so`, `include/libft8/libft8.hpp` und das CMake-Paket. Qt wird für das Test-GUI gebraucht. C++-Anwendungen müssen für Version 0.2 neu gebaut werden.
+Run `./prepare.sh` from the libft8 checkout if you need to install the build
+dependencies. `./build_ft8.sh` installs the library in `build/install/`.
+The installation includes `lib/libft8.so`, `include/libft8/libft8.hpp`,
+and the CMake package. The test GUI requires Qt. Rebuild C++ applications
+when upgrading to libft8 0.2.
 
 ```cmake
 cmake_minimum_required(VERSION 3.20)
-project(mein_programm LANGUAGES CXX)
+project(my_app LANGUAGES CXX)
 
 find_package(libft8 CONFIG REQUIRED)
-add_executable(mein_programm main.cpp)
-target_link_libraries(mein_programm PRIVATE libft8::libft8)
+add_executable(my_app main.cpp)
+target_link_libraries(my_app PRIVATE libft8::libft8)
 ```
 
 ```bash
-cmake -S . -B build -Dlibft8_ROOT=/Daten/funk/ft8/libft8/build/install
+cmake -S . -B build -Dlibft8_ROOT=/path/to/libft8/build/install
 cmake --build build
-./build/mein_programm
+./build/my_app
 ```
 
-Die folgende `main.cpp` erzeugt FT8-Sendeaudio für einen CQ-Ruf bei 1 500 Hz Audiooffset. `frame.samples` enthält die PCM-Daten.
+This `main.cpp` generates FT8 transmit audio for a CQ call at an audio
+frequency of 1,500 Hz. `frame.samples` contains the PCM data.
 
 ```cpp
 #include <libft8/libft8.hpp>
@@ -30,70 +38,85 @@ Die folgende `main.cpp` erzeugt FT8-Sendeaudio für einen CQ-Ruf bei 1 500 Hz 
 int main()
 {
     const auto frame = ft8::encode(ft8::Mode::FT8, "CQ K1ABC FN42", 1500);
-    std::cout << frame.message.text << " · " << frame.samples.size() << " Samples\n";
+    std::cout << frame.message.text << " · " << frame.samples.size() << " samples\n";
 }
 ```
 
-## Audio und Konfiguration
+## Audio and configuration
 
-| Wert | Format |
+| Input or output | Format |
 | --- | --- |
-| RX- und TX-Audio | 12 000 Samples/s, mono, PCM16 als vorzeichenbehaftete `std::int16_t`-Werte im Speicher. Der Adapter passt die Soundkartenrate in beide Richtungen an. |
-| Live-RX | `submit_audio(ft8::sample_index(adc_utc), samples)`. `adc_utc` ist die UTC-Aufnahmezeit des ersten Samples. Blöcke enthalten 1 bis 12 000 Samples. Der Sampleindex läuft über Slots und Datenlücken hinweg weiter. |
-| Offline-RX | `decode(mode, samples, options, slot_utc)`. Der Block beginnt an der UTC-Slotgrenze. Ein Slot umfasst 90 000 Samples bei FT4 oder 180 000 bei FT8. Kürzere Blöcke werden mit Nullen ergänzt. |
-| Konfiguration | `ft8::Transceiver radio(ft8::Config::load("config.json"));` startet im Empfang. In der JSON-Datei sind `callsign` und `locator` Pflicht. `mode`, RX-Suchbereich, TX-Audiooffset und PTT-Zeiten sind optional. [JSON-Beispiel](config.example.json) |
+| RX and TX audio | 12,000 samples per second, mono, signed PCM16 represented as `std::int16_t` values in memory. The adapter resamples in both directions to match the sound card. |
+| Live RX | `submit_audio(ft8::sample_index(adc_utc), samples)`. `adc_utc` is the UTC capture time of the first sample. Each block contains 1 to 12,000 samples. The sample index continues across slots and gaps in the audio stream. |
+| Offline RX | `decode(mode, samples, options, slot_utc)`. The block starts at the UTC slot boundary. A slot contains 90,000 samples in FT4 or 180,000 in FT8. Shorter blocks are padded with zeros. |
+| Configuration | `ft8::Transceiver radio(ft8::Config::load("config.json"));` starts in receive mode. The JSON file must specify `callsign` and `locator`. The mode, RX search range, TX audio frequency, and PTT timings are optional. [Example configuration](config.example.json) |
 
-UTC-Zeiten sind `ft8::Time` (`std::chrono::system_clock::time_point`). `sample_index()` und `sample_time()` rechnen zwischen UTC und Samples seit der Unix-Epoche um. Für den laufenden Betrieb braucht der Rechner synchronisierte UTC.
+UTC timestamps use `ft8::Time` (`std::chrono::system_clock::time_point`).
+`sample_index()` and `sample_time()` convert between UTC and sample
+positions relative to the Unix epoch. Live operation requires the computer's
+clock to be synchronized to UTC.
 
-## Kommandos und Ereignisse
+## Commands and events
 
-| Aufruf | Verwendung |
+| Call | Usage |
 | --- | --- |
-| `command(Command{Type::ArmTx})` | TX freigeben. `DisarmTx` sperrt TX und bricht ein laufendes QSO ab. `Type` steht für `ft8::Command::Type`. |
-| `CallCQ`, `StartQso`, `Abort` | CQ rufen, eine Station anrufen oder das QSO abbrechen. `StartQso` übernimmt `peer` oder einen aktuellen `Decode` in `selected`. |
-| `SetAuto` | Über `automatic` zwischen `Off`, `CallCQ` und `AnswerCQ` wählen. `AnswerCQ` beantwortet CQ-Rufe und direkte Anrufe an das eigene Rufzeichen. |
-| `SetMode`, `SetTxFrequency` | Über `mode` oder `tx_hz` den Modus oder TX-Audiooffset ändern. Ein Moduswechsel beendet das laufende QSO. Den Offset zwischen QSOs ändern. |
-| `SetDialFrequency` | Über `dial_frequency_hz` die tatsächliche HF-Dial-Frequenz in Hz für das nächste QSO angeben. Der Wert `0` steht für unbekannt. |
-| `set_ignore_qso_replies(bool)` | Timeout-Test schalten. Die RX-Ereignisse bleiben sichtbar. |
-| `take_events()` | Liefert RX, TX, Statuswechsel, QSO-Abschluss und Fehler. Bei `Finished` enthält `outcome` das Ergebnis, etwa `Timeout`. `CommandRejected`, `SlotMissed` und `Radio` liefern Hinweise in `detail`. |
+| `command(Command{Type::ArmTx})` | Arm TX. `DisarmTx` disables TX and aborts the current QSO. `Type` is `ft8::Command::Type`. |
+| `CallCQ`, `StartQso`, `Abort` | Call CQ, call a specific station, or abort the QSO. For `StartQso`, set `peer` or provide a recent `Decode` in `selected`. |
+| `SetAuto` | Set `automatic` to `Off`, `CallCQ`, or `AnswerCQ`. `AnswerCQ` responds to CQs and direct calls to your callsign. |
+| `SetMode`, `SetTxFrequency` | Set `mode` or `tx_hz` to change the operating mode or TX audio frequency. Changing modes ends the current QSO. Change the audio frequency between QSOs. |
+| `SetDialFrequency` | Set `dial_frequency_hz` to the actual RF dial frequency in Hz for the next QSO. Use `0` if the frequency is unknown. |
+| `set_ignore_qso_replies(bool)` | Enable or disable timeout testing. RX events remain visible. |
+| `take_events()` | Read RX, TX, state changes, QSO completion, and errors. A `Finished` event reports the result in `outcome`, such as `Timeout`. `CommandRejected`, `SlotMissed`, and `Radio` events provide information in `detail`. |
 
-`command()` bestätigt mit `true` die Aufnahme in die Warteschlange. Die Anwendung liest das Ergebnis über die Ereignisse.
+`command()` returns `true` when it queues a command. Read the events to
+determine the result.
 
-| Daten | Felder |
+| Data | Fields |
 | --- | --- |
-| `Event` bei RX/TX | `utc` ist die UTC-Slotzeit. `mode` und `frequency_hz` geben Modus und Audiooffset in Hz an. RX steht in `rx`, TX in `tx`. Bei TX enthält `audio_start` den vom Adapter gemeldeten Start. |
-| `Decode` | `message`, `snr_db` und `dt_seconds` (Zeitabweichung in Sekunden). `sync`, `quality`, `ap` und `pass` dienen der Decoderdiagnose. |
-| `Message` | `text` ist der Nachrichtentext. `source` und `destination` enthalten Rufzeichen oder als Ziel `CQ`. `kind` kennzeichnet die Nachricht, `value` enthält zum Beispiel den Locator oder Rapport. Ein unbekannter Hash erscheint im Text als `<...>`, das zugehörige Rufzeichenfeld bleibt leer. |
+| RX or TX `Event` | `utc` is the UTC slot time. `mode` and `frequency_hz` give the mode and audio frequency in Hz. RX data is in `rx` and TX data is in `tx`. For TX, `audio_start` holds the start time reported by the adapter. |
+| `Decode` | `message`, `snr_db`, and `dt_seconds` (time offset in seconds). `sync`, `quality`, `ap`, and `pass` provide decoder diagnostics. |
+| `Message` | `text` is the message text. `source` and `destination` contain callsigns, with `CQ` as a possible destination. `kind` identifies the message type. Depending on the type, `value` can hold a grid locator or signal report. An unknown hash appears as `<...>` in the text and leaves the corresponding callsign field empty. |
 
-## Freitext senden
+## Send free text
 
 ```cpp
 radio.command(ft8::Command{ft8::Command::Type::ArmTx});
 radio.send_free_text("TNX 73");
 ```
 
-Bei freigegebenem TX und freiem Sender plant `send_free_text()` eine
-einmalige Aussendung im nächsten verfügbaren Slot. Der FT4-/FT8-Freitext
-(Typ 0.0) fasst bis zu 13 Zeichen aus `A–Z`, `0–9`, Leerzeichen und
-`+ - . / ?`. Kleinbuchstaben werden groß geschrieben. Leerzeichen am
-Rand entfallen, Leerzeichen innerhalb der Nachricht bleiben erhalten.
-[FT4- und FT8-Protokoll](https://wsjt.sourceforge.io/FT4_FT8_QEX.pdf)
+When TX is armed and the transmitter is idle, `send_free_text()` schedules
+one transmission in the next available slot. FT4 and FT8 free-text messages
+(type 0.0) support up to 13 characters drawn from `A–Z`, `0–9`, spaces,
+and `+ - . / ?`. Lowercase letters are converted to uppercase. Leading and
+trailing spaces are removed and internal spaces are preserved.
+[FT4 and FT8 communication protocols](https://wsjt.sourceforge.io/FT4_FT8_QEX.pdf)
 
-`true` bestätigt die Aufnahme in die Befehlswarteschlange. Ein laufendes
-QSO, eine bereits geplante Sendung oder ungültiger Text führen zu
-`CommandRejected`. Das Ergebnis einer geplanten Freitextsendung steht
-in `FreeTextFinished.outcome`. Das Funkgerät bearbeitet PTT und Audio
-wie bei jeder anderen Sendung. `Abort` bricht den Auftrag ab.
+A return value of `true` means the command was queued. An ongoing QSO,
+a pending transmission, or invalid text triggers `CommandRejected`.
+The `FreeTextFinished` event reports the result of a scheduled transmission
+in its `outcome` field. The radio adapter handles PTT and audio as for any
+other transmission. Use `Abort` to cancel the request.
 
-## Sendeaufträge und PTT
+## Transmission requests and PTT
 
-Der Funkgeräteadapter leert `take_radio_actions()` alle paar Millisekunden. Audio und PTT werden über C++-Datenstrukturen im selben Prozess übergeben.
+The radio adapter should drain `take_radio_actions()` every few milliseconds.
+It receives audio and PTT requests through C++ data structures in the
+same process.
 
-1. Bei `Transmit` PTT setzen und `tx.frame->samples` ab `tx.audio_start` abspielen. Der späteste Start steht in `tx.latest_audio_start`. `tx.audio_end` ist das Ende der Wellenform. Bei einem späten Start liefert `playback_offset(tx, erste_dac_zeit)` die Zahl der zu überspringenden Samples. Ein leeres Ergebnis bedeutet, dass der Start außerhalb des Sendefensters liegt.
-2. Mit `report_radio()` und derselben `tx.id` zunächst `Started` samt geschätzter oder gemessener UTC-Zeit des ersten abgespielten Samples melden. Nach der Wiedergabe und Freigabe der PTT folgt `Completed`. Bei Fehlern oder abgelaufenem Sendefenster `Failed` mit `detail` melden.
-3. Bei `Cancel` das Audio für die zugehörige ID stoppen, gepufferte Samples verwerfen und PTT freigeben. Der Adapter überwacht `tx.ptt_deadline` selbst und gibt PTT spätestens dann frei.
+1. On `Transmit`, assert PTT and play `tx.frame->samples` starting at
+   `tx.audio_start`. The latest start time is `tx.latest_audio_start`.
+   `tx.audio_end` marks the end of the waveform. If playback starts late,
+   `playback_offset(tx, first_dac_utc)` gives the number of samples to skip.
+   An empty result means the start time is outside the transmit window.
+2. Use `report_radio()` with the same `tx.id` to report `Started` and the
+   estimated or measured UTC playback time of the first sample. Report
+   `Completed` after playback and PTT release. Report `Failed` with
+   `detail` if an error occurs or the transmit window expires.
+3. On `Cancel`, stop audio for the corresponding ID, discard buffered
+   samples, and release PTT. The adapter monitors `tx.ptt_deadline` and
+   releases PTT by that deadline.
 
-## ADIF und QRZ Logbuch
+## ADIF and QRZ Logbook
 
 ```json
 {
@@ -105,36 +128,47 @@ Der Funkgeräteadapter leert `take_radio_actions()` alle paar Millisekunden. Aud
 }
 ```
 
-Jedes abgeschlossene QSO erhält einen ADIF-Eintrag mit UTC, Rufzeichen, Modus,
-verfügbaren Rapporten und Locator. FT8 wird als `MODE=FT8` gespeichert. Für
-FT4 verwendet ADIF `MODE=MFSK` und `SUBMODE=FT4`. Aus der Dial-Frequenz übernimmt libft8
-`FREQ` in MHz und ermittelt `BAND`. Für einen vollständigen Logbuchimport die
-tatsächliche Dial-Frequenz im JSON, im GUI oder mit `SetDialFrequency` setzen.
-Standardmäßig liegt `libft8.adi` neben der JSON-Datei. `Config::load()` löst
-relative Logpfade von dort aus auf. Beim direkten Aufbau von `Config`
-gilt das Arbeitsverzeichnis. [ADIF-Spezifikation](https://adif.org/318/ADIF_318.htm)
+Each completed QSO gets an ADIF entry with the UTC time, callsign, mode, and
+any available signal reports and grid locator. libft8 records FT8 as
+`MODE=FT8` and FT4 as `MODE=MFSK` with `SUBMODE=FT4`. It uses the dial
+frequency to set `FREQ` in MHz and determine `BAND`. For a complete logbook
+import, set the actual dial frequency in the JSON file, in the GUI, or with
+`SetDialFrequency`. By default, `libft8.adi` sits next to the JSON file.
+`Config::load()` resolves relative log paths from the JSON file's directory.
+If you construct `Config` directly, relative paths are resolved from the
+working directory. [ADIF specification](https://adif.org/318/ADIF_318.htm)
 
-`AutoMode::AnswerCQ` überspringt bei CQ-Rufen vollständige Rufzeichen, mit
-denen im selben Log in den letzten **72 Stunden** ein QSO abgeschlossen wurde.
-Der Filter gilt band- und modusübergreifend. Beim Start liest libft8 vorhandene
-ADIF-Einträge. Die Automatik beantwortet direkte Anrufe an das eigene Rufzeichen
-auch innerhalb der 72 Stunden. Bei mehreren Rufen nimmt sie den ersten
-geeigneten. `StartQso` bleibt für gezielte Anrufe verfügbar.
+For CQ calls, `AutoMode::AnswerCQ` skips full callsigns that have a
+completed QSO in the same log within the past **72 hours**. This filter
+applies across bands and modes. libft8 reads existing ADIF entries on
+startup. Automatic operation still answers direct calls to your callsign
+within the 72-hour window. If there are several calls, it takes the first
+eligible one. Use `StartQso` to call a specific station manually.
 
-Mit einem QRZ-Logbuchschlüssel in `qrz_api_key` und einer Dial-Frequenz in einem
-ADIF-Band lädt libft8 den Eintrag nach dem lokalen Speichern per HTTPS hoch.
-QRZ verlangt für den API-Upload ein passendes Abonnement. Bei einem
-fehlgeschlagenen Upload bleibt der Eintrag im ADIF-Log und kann importiert werden.
+When `qrz_api_key` contains a QRZ Logbook API key and the dial frequency
+falls within an ADIF band, libft8 uploads the entry over HTTPS after saving
+it locally. QRZ requires an eligible subscription for API uploads. If an
+upload fails, the entry remains in the ADIF log and can be imported later.
 [QRZ Logbook API](https://www.qrz.com/docs/logbook/QRZLogbookAPI.html)
 
-`take_events()` meldet `LogSaved`, `LogError`, `QrzUploaded` oder `QrzError`
-mit Rufzeichen in `peer` und Ergebnis in `detail`. `Finished` meldet den QSO-Abschluss.
+`take_events()` returns `LogSaved`, `LogError`, `QrzUploaded`, or
+`QrzError` with the callsign in `peer` and the result in `detail`.
+`Finished` reports QSO completion.
 
-## Threads und Beenden
+## Threads and shutdown
 
-- Mehrere Threads dürfen RX-Blöcke, Kommandos und Funkgeräteberichte einreichen. `submit_audio()` kopiert die Samples. Die Eingänge verwenden begrenzte Warteschlangen und melden Ablehnung mit `false`. Rufe sie aus einem Worker auf, wenn dein Audio-Callback blockierungsfrei bleiben muss.
-- Pro Warteschlange liest genau ein Verbraucher. `take_events()` und `take_radio_actions()` entnehmen die Daten aus ihren jeweiligen Warteschlangen.
-- Der WSJT-X-Empfangszustand wird pro Prozess geteilt. Verwende für unabhängige parallele Empfänger getrennte Prozesse. Plane Offline-`decode()` außerhalb des Live-Empfangs, da beide denselben Decoder belegen.
-- ADIF und QRZ werden im Hintergrund verarbeitet. `radio.stop()` beendet die Slotplanung. Anschließend `Cancel` abholen und den Funkgeräteadapter abbauen. Beim Zerstören des `Transceiver` laufen ausstehende Logbuchaufträge zu Ende.
+- Multiple threads can submit RX blocks, commands, and radio reports.
+  `submit_audio()` copies the samples. The input queues have bounded
+  capacity and return `false` when a submission is rejected. Submit from
+  a worker thread if your audio callback must remain non-blocking.
+- Use one consumer per queue. `take_events()` and `take_radio_actions()`
+  drain their respective queues.
+- WSJT-X receiver state is shared within a process. Use separate processes
+  for independent receivers running in parallel. Run offline `decode()`
+  outside live reception because both operations use the same decoder.
+- ADIF logging and QRZ uploads run in the background. `radio.stop()` stops
+  slot scheduling. Then retrieve the `Cancel` request and shut down the
+  radio adapter. Pending logbook operations finish when the `Transceiver`
+  is destroyed.
 
-[API-Header](include/libft8/libft8.hpp) · [Audio und PTT im Qt-Beispiel](examples/soundcard.cpp) · [GPLv3](COPYING)
+[API header](include/libft8/libft8.hpp) · [Audio and PTT in the Qt example](examples/soundcard.cpp) · [GPLv3](COPYING)
