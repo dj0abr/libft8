@@ -1,0 +1,578 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include "temp_directory.hpp"
+#include <libft8/libft8.hpp>
+#include <algorithm>
+#include <atomic>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <thread>
+
+using namespace std::chrono;
+using namespace std::chrono_literals;
+
+namespace ft8::detail {
+struct ReplayClock {
+    std::atomic<std::int64_t> elapsed_ms{0};
+    const Time origin;
+
+    std::unique_ptr<Transceiver> make(Config config)
+    {
+        return std::unique_ptr<Transceiver>(new Transceiver(std::move(config), [this] {
+            const auto elapsed = milliseconds(elapsed_ms.load());
+            return std::pair{origin + elapsed, steady_clock::time_point(elapsed)};
+        }));
+    }
+
+    void advance(Time now)
+    {
+        const auto step = duration_cast<milliseconds>(now - origin).count();
+        if (step < elapsed_ms.load()) throw std::runtime_error("Replay went backwards");
+        elapsed_ms.store(step);
+    }
+};
+} // namespace ft8::detail
+
+namespace {
+using Type = ft8::Command::Type;
+using EventType = ft8::Event::Type;
+
+void check(bool good, std::string message)
+{
+    if (!good) throw std::runtime_error(std::move(message));
+}
+
+struct Replay {
+    TempDirectory temp;
+    ft8::detail::ReplayClock clock;
+    const ft8::Mode mode;
+    const milliseconds period;
+    const milliseconds nominal;
+    const milliseconds late;
+    std::unique_ptr<ft8::Transceiver> engine;
+    std::vector<ft8::Event> events;
+
+    explicit Replay(ft8::Mode requested, std::string own = "K1ABC",
+                    std::filesystem::path log = {}, ft8::Time start = ft8::Time(12h))
+        : clock{.origin = start}, mode(requested), period(ft8::slot_duration(mode)),
+          nominal(mode == ft8::Mode::FT4 ? 300ms : 500ms),
+          late(mode == ft8::Mode::FT4 ? 100ms : 180ms)
+    {
+        ft8::Config config;
+        config.callsign = std::move(own);
+        config.locator = "FN42";
+        config.mode = mode;
+        config.decode = {600, 2600, 2};
+        config.dial_frequency_hz = 14074000;
+        config.adif_log_path = log.empty() ? temp.path / "qso.adi" : std::move(log);
+        engine = clock.make(config);
+    }
+
+    ft8::Time slot(int number) const { return clock.origin + number * period; }
+
+    void cmd(Type type) { check(engine->command(ft8::Command{type}), "command queue rejected"); }
+
+    void arm()
+    {
+        cmd(Type::ArmTx);
+        await_event([](const auto& e) { return e.type == EventType::StateChanged && e.armed; }, "Arm");
+    }
+
+    template<class Predicate>
+    ft8::Event await_event(Predicate predicate, const std::string& description)
+    {
+        const auto deadline = steady_clock::now() + 2s;
+        do {
+            auto pending = engine->take_events();
+            for (auto& e : pending) {
+                if ((e.type == EventType::Radio || e.type == EventType::CommandRejected) && !predicate(e))
+                    throw std::runtime_error("Engine rejected " + description + ": " + e.detail);
+                events.push_back(std::move(e));
+            }
+            const auto match = std::find_if(events.begin(), events.end(), predicate);
+            if (match != events.end()) {
+                auto result = std::move(*match);
+                events.erase(events.begin(), std::next(match));
+                return result;
+            }
+            std::this_thread::sleep_for(2ms);
+        } while (steady_clock::now() < deadline);
+        throw std::runtime_error("Timed out waiting for " + description);
+    }
+
+    ft8::Playback await_tx(int number, ft8::Kind kind, bool retry = false)
+    {
+        const auto origin = slot(number);
+        clock.advance(origin + nominal - 115ms + (retry ? late - 15ms : 0ms));
+        const auto deadline = steady_clock::now() + 2s;
+        do {
+            for (const auto& action : engine->take_radio_actions()) {
+                if (action.type == ft8::RadioAction::Type::Transmit) {
+                    check(action.tx.slot == origin, "Transmission missed the next slot");
+                    check(action.tx.frame->message.kind == kind,
+                          "Unexpected TX: " + action.tx.frame->message.text);
+                    return action.tx;
+                }
+            }
+            std::this_thread::sleep_for(2ms);
+        } while (steady_clock::now() < deadline);
+        throw std::runtime_error("No transmit action for slot " + std::to_string(number));
+    }
+
+    ft8::Message tx(int number, ft8::Kind kind, bool retry = false)
+    {
+        const auto action = await_tx(number, kind, retry);
+        complete_tx(action);
+        return action.frame->message;
+    }
+
+    void complete_tx(const ft8::Playback& action)
+    {
+        const auto first_audio = std::max(action.audio_start, clock.origin + milliseconds(clock.elapsed_ms.load()));
+        clock.advance(first_audio);
+        check(engine->report_radio({action.id, ft8::RadioReport::Status::Started,
+                                   first_audio, {}}), "TX start report");
+        await_event([&](const auto& row) { return row.type == EventType::Tx && row.utc == action.slot; }, "Start TX");
+        clock.advance(action.audio_end);
+        check(engine->report_radio({action.id, ft8::RadioReport::Status::Completed, {}, {}}), "TX completion report");
+        const auto kind = action.frame->message.kind;
+        const auto completion = await_event([&](const auto& row) {
+            if (kind == ft8::Kind::Text) return row.type == EventType::FreeTextFinished;
+            return row.type == EventType::StateChanged || row.type == EventType::Finished;
+        }, "Complete TX");
+        if (kind == ft8::Kind::SignOff || kind == ft8::Kind::Text)
+            check(completion.outcome == ft8::Outcome::Completed, "Missing transmission completion");
+    }
+
+    std::string rx(int number, std::string_view message, std::string_view second = {}, int frequency_hz = 1500)
+    {
+        const auto wave = ft8::encode(mode, message, frequency_hz);
+        std::vector<ft8::Sample> pcm(ft8::sample_index(ft8::Time(period)));
+        auto signal_start = pcm.begin() + ft8::sample_index(ft8::Time(nominal));
+        std::copy(wave.samples.begin(), wave.samples.end(), signal_start);
+        if (!second.empty()) {
+            const auto other = ft8::encode(mode, second, 1950);
+            std::transform(wave.samples.begin(), wave.samples.end(), other.samples.begin(), signal_start,
+                [](ft8::Sample a, ft8::Sample b) { return static_cast<ft8::Sample>((a + b) / 2); });
+        }
+        const auto origin = slot(number);
+        const auto cutoff = mode == ft8::Mode::FT4 ? 6048ms : 11808ms;
+        clock.advance(origin + cutoff);
+        const auto begin = ft8::sample_index(origin);
+        const auto cutoff_samples = ft8::sample_index(ft8::Time(cutoff));
+        for (std::int64_t start = 0; start < cutoff_samples; start += ft8::sample_rate) {
+            const auto count = std::min<std::int64_t>(ft8::sample_rate, cutoff_samples - start);
+            check(engine->submit_audio(begin + start, std::span(pcm).subspan(start, count)), "PCM input rejected");
+        }
+        const auto received = await_event([&](const auto& row) {
+            return row.rx && row.rx->slot == origin &&
+                   (row.rx->message.text == message || (!second.empty() && row.rx->message.text == second));
+        }, std::string(message));
+        check(received.rx->pass == (mode == ft8::Mode::FT4 ? 21 : 41), "Missing early RX decode");
+        if (mode == ft8::Mode::FT8) {
+            clock.advance(origin + 14400ms);
+            for (std::int64_t start = cutoff_samples; start < 172800; start += ft8::sample_rate) {
+                const auto count = std::min<std::int64_t>(ft8::sample_rate, 172800 - start);
+                check(engine->submit_audio(begin + start, std::span(pcm).subspan(start, count)), "PCM tail rejected");
+            }
+        }
+        if (!second.empty()) {
+            const auto remaining = received.rx->message.text == message ? second : message;
+            await_event([&](const auto& row) {
+                return row.rx && row.rx->slot == origin && row.rx->message.text == remaining;
+            }, std::string(remaining));
+        }
+        return received.rx->message.source;
+    }
+
+    void finished(ft8::Outcome outcome)
+    {
+        const auto at_end = await_event([](const auto& e) {
+            return e.type == EventType::Finished;
+        }, "QSO result");
+        check(at_end.outcome == outcome, "Unexpected QSO outcome: " + at_end.detail);
+    }
+};
+
+void calling(ft8::Mode mode)
+{
+    Replay run(mode);
+    run.arm();
+    run.cmd(Type::CallCQ);
+    run.await_event([](const auto& e) { return e.state == ft8::State::CallingCQ; }, "CQ state");
+    run.tx(0, ft8::Kind::CQ);
+    run.rx(1, "K1ABC W9XYZ EN50");
+    run.tx(2, ft8::Kind::Report);
+    run.rx(3, "K1ABC W9XYZ R-12");
+    run.tx(4, ft8::Kind::RR73);
+    run.rx(5, "K1ABC W9XYZ 73");
+    run.finished(ft8::Outcome::Completed);
+}
+
+void answering(ft8::Mode mode)
+{
+    Replay run(mode);
+    run.arm();
+    ft8::Command automatic{Type::SetAuto};
+    automatic.automatic = ft8::AutoMode::AnswerCQ;
+    check(run.engine->command(automatic), "auto-answer queue");
+    run.await_event([](const auto& e) { return e.automatic == ft8::AutoMode::AnswerCQ; }, "auto-answer state");
+    const auto peer = run.rx(0, "CQ W9XYZ EN50", "CQ N0ABC EM00");
+    check(run.tx(1, ft8::Kind::Locator).destination == peer, "Answer must go to the first decoded CQ");
+    const int frequency_hz = peer == "W9XYZ" ? 1500 : 1950;
+    run.rx(2, "K1ABC " + peer + " -10", {}, frequency_hz);
+    run.tx(3, ft8::Kind::RogerReport);
+    run.rx(4, "K1ABC " + peer + " RR73", {}, frequency_hz);
+    run.tx(5, ft8::Kind::SignOff);
+}
+
+void free_text(ft8::Mode mode)
+{
+    Replay run(mode);
+    const auto rejected = [&](std::string_view reason) {
+        const auto event = run.await_event([](const auto& e) { return e.type == EventType::CommandRejected; }, "rejection");
+        check(event.detail.find(reason) != std::string::npos, "Unexpected free-text rejection: " + event.detail);
+    };
+    check(run.engine->send_free_text("TEST"), "enqueue unarmed text");
+    rejected("Enable TX");
+    run.arm();
+    check(run.engine->send_free_text("ABCDEFGHIJKLMN"), "enqueue oversized text");
+    rejected("13 characters");
+    check(run.engine->send_free_text("TEST!"), "enqueue unsupported character");
+    rejected("allows A-Z");
+    check(run.engine->send_free_text("  dj0abr dl1abc  "), "enqueue free text");
+    run.await_event([](const auto& e) { return e.state == ft8::State::SendingFreeText; }, "free text scheduled");
+    check(run.engine->send_free_text("ANOTHER"), "enqueue additional text");
+    rejected("already active");
+
+    const auto action = run.await_tx(1, ft8::Kind::Text);
+    check(action.frame->message.text == "DJ0ABR DL1ABC", "Wrong text on transmit");
+    run.complete_tx(action);
+    std::vector<ft8::Sample> pcm(ft8::sample_index(ft8::Time(run.period)));
+    std::copy(action.frame->samples.begin(), action.frame->samples.end(),
+              pcm.begin() + ft8::sample_index(ft8::Time(run.nominal)));
+    const auto decoded = ft8::decode(mode, pcm, {600, 2600, 2});
+    check(std::any_of(decoded.begin(), decoded.end(), [](const auto& row) {
+        return row.message.kind == ft8::Kind::Text && row.message.text == "DJ0ABR DL1ABC" &&
+               row.message.source.empty() && row.message.destination.empty();
+    }), "Type 0.0 reinterpreted as a direct call");
+
+    run.clock.advance(run.slot(2) + 1s);
+    check(run.engine->take_radio_actions().empty(), "Free text must not repeat");
+    check(run.engine->send_free_text("STOP  73/+-.?"), "enqueue another text");
+    run.await_event([](const auto& e) { return e.state == ft8::State::SendingFreeText; }, "second free text scheduled");
+    const auto cancel = run.await_tx(3, ft8::Kind::Text);
+    check(cancel.frame->message.text == "STOP  73/+-.?", "Spacing or punctuation was lost");
+    run.cmd(Type::Abort);
+    const auto aborted = run.await_event([](const auto& e) { return e.type == EventType::FreeTextFinished; }, "aborted text");
+    check(aborted.outcome == ft8::Outcome::Aborted, "Free text did not abort");
+    const auto actions = run.engine->take_radio_actions();
+    check(actions.size() == 1 && actions.front().type == ft8::RadioAction::Type::Cancel &&
+          actions.front().tx.id == cancel.id, "Missing radio cancel");
+    run.engine.reset();
+    check(!std::filesystem::exists(run.temp.path / "qso.adi"), "Free text must not enter the QSO log");
+}
+
+void direct_answer(ft8::Mode mode, std::string_view incoming, bool has_report)
+{
+    Replay run(mode, "DJ0ABR");
+    run.arm();
+    ft8::Command set{Type::SetAuto};
+    set.automatic = ft8::AutoMode::AnswerCQ;
+    check(run.engine->command(set), "enable direct auto-answer");
+    run.await_event([](const auto& e) { return e.automatic == ft8::AutoMode::AnswerCQ; }, "auto-answer");
+
+    run.rx(0, "W9XYZ DL1ABC");
+    run.rx(2, "DJ0ABR DL1ABC RR73");
+    run.rx(4, incoming);
+    if (has_report) {
+        check(run.tx(5, ft8::Kind::RogerReport).destination == "DL1ABC", "Report reply went to wrong station");
+        run.rx(6, "DJ0ABR DL1ABC RR73");
+        run.tx(7, ft8::Kind::SignOff);
+    } else {
+        check(run.tx(5, ft8::Kind::Report).destination == "DL1ABC", "Direct call reply went to wrong station");
+        run.rx(6, "DJ0ABR DL1ABC R-12");
+        run.tx(7, ft8::Kind::RR73);
+        run.rx(8, "DJ0ABR DL1ABC 73");
+        run.finished(ft8::Outcome::Completed);
+    }
+}
+
+void learn_hash(ft8::Mode mode)
+{
+    // An unknown hash stays unresolved until the receiver decodes a full call.
+    const std::string special = mode == ft8::Mode::FT4 ? "HB9TEST2026" : "DL2026XYZ";
+    const std::string standard = mode == ft8::Mode::FT4 ? "K7ZOU" : "N7QST";
+    const auto start = mode == ft8::Mode::FT4 ? 3600 : 6000;
+    const auto samples = ft8::sample_index(ft8::Time(ft8::slot_duration(mode)));
+    const auto decode_message = [&](const ft8::Encoded& frame, std::string_view text) {
+        std::vector<ft8::Sample> audio(samples);
+        std::copy(frame.samples.begin(), frame.samples.end(), audio.begin() + start);
+        const auto rows = ft8::decode(mode, audio, {600, 2600, 2});
+        const auto it = std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return row.message.text == text; });
+        check(it != rows.end(), "Expected hash decode: " + std::string(text));
+        return it->message;
+    };
+
+    const auto report = ft8::encode(mode, standard + " " + special + " -12");
+    check(report.message.text == standard + " <" + special + "> -12", "Report must hash the special call");
+    const auto unknown = decode_message(report, standard + " <...> -12");
+    check(unknown.kind == ft8::Kind::Report && unknown.source.empty() && unknown.destination == standard,
+          "Unknown hash hid the report or was treated as a callsign");
+    const auto cq = ft8::encode(mode, "CQ " + special + " FN42");
+    check(cq.message.text == "CQ " + special, "Special CQ must introduce the full call");
+    decode_message(cq, cq.message.text);
+    check(decode_message(report, report.message.text).source == special, "22-bit lookup did not resolve learned call");
+
+    const auto closing = ft8::encode(mode, special + " " + standard + " 73");
+    check(closing.message.text == special + " <" + standard + "> 73", "73 must use the 12-bit hash");
+    const auto unknown_closing = decode_message(closing, special + " <...> 73");
+    check(unknown_closing.source.empty() && unknown_closing.destination == special, "Guessed a 12-bit hash");
+    const auto normal_cq = ft8::encode(mode, "CQ " + standard + " FN42");
+    decode_message(normal_cq, normal_cq.message.text);
+    check(decode_message(closing, closing.message.text).source == standard, "12-bit lookup did not resolve learned call");
+}
+
+void special_calling(ft8::Mode mode, const std::string& own)
+{
+    Replay run(mode, own);
+    run.arm();
+    run.cmd(Type::CallCQ);
+    run.await_event([](const auto& e) { return e.state == ft8::State::CallingCQ; }, "special CQ");
+    check(run.tx(0, ft8::Kind::CQ).text == "CQ " + own, "Special CQ transmitted a shortened call");
+    run.rx(1, "<" + own + "> W9XYZ EN50");
+    check(run.tx(2, ft8::Kind::Report).text.starts_with("W9XYZ <" + own + "> "), "Own special call must be hashed in a report");
+    run.rx(3, "<" + own + "> W9XYZ R-12");
+    check(run.tx(4, ft8::Kind::RR73).text == "<W9XYZ> " + own + " RR73", "Special CQ must sign with full call");
+    run.rx(5, own + " <W9XYZ> 73");
+    run.finished(ft8::Outcome::Completed);
+}
+
+void special_answering(ft8::Mode mode, const std::string& own)
+{
+    Replay run(mode, own);
+    run.arm();
+    ft8::Command automatic{Type::SetAuto};
+    automatic.automatic = ft8::AutoMode::AnswerCQ;
+    check(run.engine->command(automatic), "auto-answer queue");
+    run.await_event([](const auto& e) { return e.automatic == ft8::AutoMode::AnswerCQ; }, "auto-answer state");
+    run.rx(0, "CQ W9XYZ EN50");
+    check(run.tx(1, ft8::Kind::Calls).text == "<W9XYZ> " + own, "Initial reply must advertise full special call");
+    run.rx(2, "<" + own + "> W9XYZ -10");
+    check(run.tx(3, ft8::Kind::RogerReport).text.starts_with("W9XYZ <" + own + "> R"), "R+report must hash the special call");
+    run.rx(4, own + " <W9XYZ> RR73");
+    check(run.tx(5, ft8::Kind::SignOff).text == "<W9XYZ> " + own + " 73", "Special 73 must use type 4");
+}
+
+void standard_calling_special_peer(ft8::Mode mode, const std::string& peer)
+{
+    Replay run(mode);
+    run.arm();
+    run.cmd(Type::CallCQ);
+    run.await_event([](const auto& e) { return e.state == ft8::State::CallingCQ; }, "standard CQ");
+    run.tx(0, ft8::Kind::CQ);
+    run.rx(1, "<K1ABC> " + peer);
+    check(run.tx(2, ft8::Kind::Report).text.starts_with("<" + peer + "> K1ABC "), "Call-only answer must elicit a report");
+    run.rx(3, "K1ABC <" + peer + "> R-12");
+    check(run.tx(4, ft8::Kind::RR73).text == peer + " <K1ABC> RR73", "Type-4 RR73 addressed to peer");
+    run.rx(5, "<K1ABC> " + peer + " 73");
+    run.finished(ft8::Outcome::Completed);
+}
+
+void dial_special_peer(ft8::Mode mode)
+{
+    const std::string peer = mode == ft8::Mode::FT4 ? "DL2026CQ" : "HB9TEST2025";
+    Replay run(mode);
+    run.arm();
+    ft8::Command command{Type::StartQso};
+    command.peer = peer;
+    check(run.engine->command(command), "direct call queue");
+    run.await_event([](const auto& e) { return e.state == ft8::State::WaitingForReport; }, "direct call state");
+    check(run.tx(0, ft8::Kind::Locator).text == "<" + peer + "> K1ABC FN42", "Direct call must preserve the special call");
+    run.rx(1, "K1ABC <" + peer + "> -10");
+    run.tx(2, ft8::Kind::RogerReport);
+}
+
+void timeout_with_replies(ft8::Mode mode)
+{
+    Replay run(mode);
+    run.arm();
+    run.engine->set_ignore_qso_replies(true);
+    ft8::Command start{Type::StartQso};
+    start.peer = "W9XYZ";
+    check(run.engine->command(start), "timeout test start");
+    run.await_event([](const auto& e) { return e.state == ft8::State::WaitingForReport; }, "waiting for report");
+    const auto initial = run.tx(0, ft8::Kind::Locator);
+    for (int retry = 1; retry <= 3; ++retry) {
+        run.rx(2 * retry - 1, "K1ABC W9XYZ -12");
+        check(run.tx(2 * retry, ft8::Kind::Locator, true).text == initial.text,
+              "A discarded reply changed the repeated message");
+    }
+    run.rx(7, "K1ABC W9XYZ -12");
+    run.clock.advance(run.slot(8) + run.nominal);
+    run.finished(ft8::Outcome::Timeout);
+    check(run.engine->take_radio_actions().empty(), "Timeout test sent more than three repeats");
+
+    // With the test switched off, a new QSO accepts reports again.
+    run.engine->set_ignore_qso_replies(false);
+    run.clock.advance(run.slot(8) + 1s);
+    start.peer = "W6LAA";
+    check(run.engine->command(start), "start after timeout test");
+    run.await_event([](const auto& e) { return e.state == ft8::State::WaitingForReport; }, "waiting after timeout test");
+    run.tx(9, ft8::Kind::Locator);
+    run.rx(10, "K1ABC W6LAA -12");
+    run.tx(11, ft8::Kind::RogerReport);
+    run.engine.reset();
+    check(!std::filesystem::exists(run.temp.path / "qso.adi"), "Timeout and abort must not enter the ADIF log");
+}
+
+void logged_auto_reply(ft8::Mode mode)
+{
+    const auto enable = [](Replay& run) {
+        run.arm();
+        ft8::Command set{Type::SetAuto};
+        set.automatic = ft8::AutoMode::AnswerCQ;
+        check(run.engine->command(set), "enable auto-answer");
+        run.await_event([](const auto& e) { return e.automatic == ft8::AutoMode::AnswerCQ; }, "auto-answer");
+    };
+
+    TempDirectory temp;
+    const auto path = temp.path / "shared.adi";
+    {
+        Replay run(mode, "K1ABC", path);
+        enable(run);
+        run.rx(0, "CQ W9XYZ EN50");
+        run.tx(1, ft8::Kind::Locator);
+        run.rx(2, "K1ABC W9XYZ -10");
+        run.tx(3, ft8::Kind::RogerReport);
+        run.rx(4, "K1ABC W9XYZ RR73");
+        run.tx(5, ft8::Kind::SignOff);
+        const auto saved = run.await_event([](const auto& e) { return e.type == EventType::LogSaved; }, "ADIF save");
+        check(saved.peer == "W9XYZ", "Logged the wrong station");
+        std::ifstream input(path);
+        const std::string adif{std::istreambuf_iterator<char>(input), {}};
+        check(adif.find("<CALL:5>W9XYZ") != std::string::npos &&
+              adif.find("<FREQ:9>14.074000<BAND:3>20m") != std::string::npos &&
+              adif.find("<GRIDSQUARE:4>EN50") != std::string::npos &&
+              adif.find("<RST_RCVD:3>-10") != std::string::npos, "ADIF lacks actual QSO data");
+
+        check(run.rx(6, "CQ W9XYZ EN50", "CQ W6LAA DM04") == "W9XYZ", "Worked call must be decoded first in the test");
+        check(run.tx(7, ft8::Kind::Locator).destination == "W6LAA", "Must skip the recent call within the same slot");
+    }
+    {
+        Replay restarted(mode, "K1ABC", path, ft8::Time(13h));
+        enable(restarted);
+        check(restarted.rx(0, "CQ W9XYZ EN50", "CQ W6LAA DM04") == "W9XYZ", "Expected recent call first after restart");
+        check(restarted.tx(1, ft8::Kind::Locator).destination == "W6LAA", "Must skip logged station after restart");
+    }
+    {
+        Replay directed(mode, "K1ABC", path, ft8::Time(13h));
+        enable(directed);
+        directed.rx(0, "K1ABC W9XYZ");
+        check(directed.tx(1, ft8::Kind::Report).destination == "W9XYZ",
+              "The CQ history filter must allow a direct call");
+    }
+    {
+        Replay aged(mode, "K1ABC", path, ft8::Time(12h + days(4)));
+        enable(aged);
+        aged.rx(0, "CQ W9XYZ EN50");
+        check(aged.tx(1, ft8::Kind::Locator).destination == "W9XYZ", "Station should be eligible again after 72 hours");
+    }
+    {
+        Replay manual(mode, "K1ABC", path, ft8::Time(13h));
+        manual.arm();
+        ft8::Command start{Type::StartQso};
+        start.peer = "W9XYZ";
+        check(manual.engine->command(start), "manual call");
+        manual.await_event([](const auto& e) { return e.state == ft8::State::WaitingForReport; }, "manually called partner");
+        check(manual.tx(0, ft8::Kind::Locator).destination == "W9XYZ", "Log filter must apply only to auto-answer");
+    }
+}
+
+void late_ft8_report()
+{
+    Replay run(ft8::Mode::FT8);
+    run.arm();
+    ft8::Command start(Type::StartQso);
+    start.peer = "W9XYZ";
+    check(run.engine->command(start), "late report QSO queue");
+    run.await_event([](const auto& e) { return e.state == ft8::State::WaitingForReport; }, "initial QSO state");
+    run.tx(0, ft8::Kind::Locator);
+
+    const auto origin = run.slot(1);
+    const auto wave = ft8::encode(run.mode, "K1ABC W9XYZ -12", 1500);
+    constexpr std::size_t final_cutoff = 172800;
+    std::vector<ft8::Sample> pcm(final_cutoff);
+    std::copy(wave.samples.begin(), wave.samples.end(),
+              pcm.begin() + ft8::sample_index(ft8::Time(run.nominal)));
+
+    // The complete receive slot reaches the decoder after the immediate TX window.
+    run.clock.advance(run.slot(2) + 700ms);
+    const auto begin = ft8::sample_index(origin);
+    for (std::size_t offset = 0; offset < pcm.size(); offset += ft8::sample_rate) {
+        const auto count = std::min<std::size_t>(ft8::sample_rate, pcm.size() - offset);
+        check(run.engine->submit_audio(begin + offset, std::span(pcm).subspan(offset, count)),
+              "late PCM input rejected");
+    }
+    const auto row = run.await_event([&](const auto& e) {
+        return e.rx && e.utc == origin && e.rx->message.kind == ft8::Kind::Report;
+    }, "late final-pass report");
+    check(row.rx->pass == 50, "late report should have been decoded in the final pass");
+    run.await_event([](const auto& e) {
+        return e.type == EventType::StateChanged && e.state == ft8::State::WaitingForAcknowledgment;
+    }, "late report advancing to acknowledgment");
+    check(run.engine->take_radio_actions().empty(), "unexpected transmission in the missed slot");
+    const auto response = run.tx(4, ft8::Kind::RogerReport);
+    check(response.destination == "W9XYZ", "late response addressed to the wrong station");
+}
+
+void timeout()
+{
+    Replay run(ft8::Mode::FT4);
+    run.arm();
+    run.cmd(Type::CallCQ);
+    run.await_event([](const auto& e) { return e.state == ft8::State::CallingCQ; }, "CQ state");
+    run.tx(0, ft8::Kind::CQ);
+    for (const auto number : {2, 4, 6}) run.tx(number, ft8::Kind::CQ, true);
+    run.clock.advance(run.slot(8) + 300ms);
+    run.finished(ft8::Outcome::Timeout);
+    check(run.engine->take_radio_actions().empty(), "Unexpected fourth retry");
+}
+} // namespace
+
+int main()
+try {
+    for (auto mode : {ft8::Mode::FT4, ft8::Mode::FT8}) {
+        calling(mode);
+        answering(mode);
+        direct_answer(mode, "DJ0ABR DL1ABC", false);
+        direct_answer(mode, "DJ0ABR DL1ABC JO43", false);
+        direct_answer(mode, "DJ0ABR DL1ABC -12", true);
+        free_text(mode);
+        std::cout << "FT" << static_cast<int>(mode) << " one-slot free text passed\n";
+        std::cout << "FT" << static_cast<int>(mode) << " directed calls passed\n";
+        std::cout << "FT" << static_cast<int>(mode) << " calling and answering the first of two CQs in the next slots passed\n";
+        learn_hash(mode);
+        const std::string special = mode == ft8::Mode::FT4 ? "PJ4/K1ABC" : "YW18FIFA";
+        special_calling(mode, special);
+        special_answering(mode, special);
+        // Offline decoding clears the active own/peer context.
+        ft8::decode(mode, std::vector<ft8::Sample>(ft8::sample_index(ft8::Time(ft8::slot_duration(mode)))));
+        standard_calling_special_peer(mode, mode == ft8::Mode::FT4 ? "K9XYZ/3" : "DL2026HAM");
+        dial_special_peer(mode);
+        std::cout << "FT" << static_cast<int>(mode) << " hash learning and nonstandard QSOs passed\n";
+        timeout_with_replies(mode);
+        std::cout << "FT" << static_cast<int>(mode) << " ignored replies, timed out and accepted replies after turning the test off\n";
+    }
+    for (auto mode : {ft8::Mode::FT4, ft8::Mode::FT8}) logged_auto_reply(mode);
+    std::cout << "ADIF and auto-answer filtering across restart and expiry passed in both modes\n";
+    late_ft8_report();
+    std::cout << "Late FT8 report advanced the QSO in the next slot of the same parity\n";
+    timeout();
+    std::cout << "Exactly three retries and return to RX passed\n";
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}
+
