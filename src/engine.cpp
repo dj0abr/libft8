@@ -17,6 +17,7 @@ using namespace std::chrono;
 using detail::Steady;
 constexpr auto tick_period = 5ms;
 constexpr auto final_decode_grace = 1100ms;
+constexpr auto ft8_reply_delay = 1s;
 
 unsigned parity(Mode mode, Time slot)
 {
@@ -49,6 +50,8 @@ struct Result {
     std::optional<Decode> decode;
 };
 
+enum class QsoTransmission { Initial, Reply, FinalReply };
+
 struct Qso {
     State state;
     unsigned parity;
@@ -62,6 +65,7 @@ struct Qso {
     bool final_message = false;
     std::string payload;
     detail::Contact contact;
+    std::optional<Decode> reply_after_tx{};
 };
 
 std::string format_report(int snr)
@@ -162,6 +166,11 @@ struct Transceiver::Impl {
         if (decoder.joinable()) decoder.join();
     }
 
+    bool scheduled_cq() const
+    {
+        return scheduled && scheduled->frame->message.kind == Kind::CQ;
+    }
+
     void publish(Event event)
     {
         if (event.utc == Time{}) event.utc = clock().first;
@@ -173,7 +182,7 @@ struct Transceiver::Impl {
             event.peer = qso->peer;
             event.retries = qso->attempts > 0 ? qso->attempts - 1 : 0;
         } else if (scheduled) {
-            event.state = State::SendingFreeText;
+            event.state = scheduled_cq() ? State::CallingCQ : State::SendingFreeText;
         }
         enqueue_event(std::move(event));
     }
@@ -215,7 +224,7 @@ struct Transceiver::Impl {
 
     void finish(Outcome outcome, std::string reason)
     {
-        const bool free_text = scheduled && !qso;
+        const bool free_text = scheduled && !qso && scheduled->frame->message.kind == Kind::Text;
         clear_schedule(outcome != Outcome::Completed);
         if (qso) {
             Event event(Event::Type::Finished);
@@ -270,20 +279,35 @@ struct Transceiver::Impl {
         return slot;
     }
 
-    void schedule(Time slot, std::shared_ptr<const Encoded> frame, int frequency)
+    void schedule(Time slot, std::shared_ptr<const Encoded> frame, int frequency, milliseconds delay = 0ms)
     {
-        const auto audio_start = slot + nominal_start(mode);
+        const auto nominal = slot + nominal_start(mode);
+        const auto audio_start = nominal + delay;
+        const auto latest_start = delay > 0ms ? std::min(audio_start + late(), nominal + ft8_reply_delay)
+                                              : audio_start + late();
         const auto audio_end = audio_start + (sample_time(frame->samples.size()) - Time{});
-        scheduled = Playback{++next_id, slot, audio_start, audio_start + late(), audio_end,
+        scheduled = Playback{++next_id, slot, audio_start, latest_start, audio_end,
             std::min(slot + slot_duration(mode), audio_end + 350ms), mode,
             static_cast<float>(frequency), std::move(frame)};
         handed_off = false;
         audio_started = false;
     }
 
-    void plan(Time slot)
+    void plan(Time slot, QsoTransmission transmission = QsoTransmission::Initial)
     {
-        schedule(slot, current_frame, qso->tx_hz);
+        auto delay = 0ms;
+        if (mode == Mode::FT8 && transmission != QsoTransmission::Initial) {
+            const auto now = clock().first;
+            const auto lead = milliseconds(config.ptt_lead_ms);
+            const auto extra = ceil<milliseconds>(now + lead + 2 * tick_period - (slot + nominal_start(mode)));
+            if (extra > ft8_reply_delay) {
+                slot = next_slot(now, qso->parity);
+            } else if (extra > late()) {
+                // Move the whole waveform to keep the first sync block.
+                delay = extra;
+            }
+        }
+        schedule(slot, current_frame, qso->tx_hz, delay);
         qso->waiting = false;
     }
 
@@ -300,26 +324,35 @@ struct Transceiver::Impl {
         note(Event::Type::StateChanged);
     }
 
-    void send(State state, std::string payload, Time slot, bool final_message = false)
+    void send(State state, std::string payload, Time slot,
+              QsoTransmission transmission = QsoTransmission::Initial)
     {
         auto frame = std::make_shared<const Encoded>(encode(mode, payload,
             static_cast<float>(qso->tx_hz), config.callsign, qso->peer));
         qso->state = state;
         qso->payload = std::move(payload);
         qso->attempts = 0;
-        qso->final_message = final_message;
+        qso->final_message = transmission == QsoTransmission::FinalReply;
         current_frame = std::move(frame);
-        plan(slot);
+        plan(slot, transmission);
         note(Event::Type::StateChanged);
     }
 
     void start_cq(Time now, std::optional<unsigned> wanted)
     {
         const auto slot = next_slot(now, wanted);
+        const std::string payload = "CQ " + config.callsign + " " + config.locator.substr(0, 4);
+        if (automatic == AutoMode::Off) {
+            auto frame = std::make_shared<const Encoded>(encode(mode, payload, static_cast<float>(tx_hz), config.callsign));
+            schedule(slot, std::move(frame), tx_hz);
+            note(Event::Type::StateChanged);
+            return;
+        }
+
         qso = Qso{State::CallingCQ, parity(mode, slot), {}, {}, tx_hz,
                   now + seconds(config.qso_timeout_seconds), {}, 0, false, false, {}, {}};
         qso->contact.dial_frequency_hz = dial_frequency_hz;
-        send(State::CallingCQ, "CQ " + config.callsign + " " + config.locator.substr(0, 4), slot);
+        send(State::CallingCQ, payload, slot);
     }
 
     bool supported_peer(std::string_view peer) const
@@ -327,8 +360,14 @@ struct Transceiver::Impl {
         return detail::standard_callsign(config.callsign) || detail::standard_callsign(peer);
     }
 
+    bool is_direct_call(const Message& message) const
+    {
+        return message.destination == config.callsign &&
+            (message.kind == Kind::Calls || message.kind == Kind::Locator || message.kind == Kind::Report);
+    }
+
     void start_qso(std::string peer, const std::optional<Decode>& selected,
-                   std::optional<unsigned> wanted, Time now, bool answer_direct = false)
+                   std::optional<unsigned> wanted, Time now)
     {
         if (!supported_peer(peer))
             throw std::invalid_argument("A standard FT4/FT8 QSO requires one standard callsign");
@@ -345,14 +384,12 @@ struct Transceiver::Impl {
             qso->contact.locator = selected->message.value;
         const std::string calls = qso->peer + " " + config.callsign;
         try {
-            if (selected && selected->message.destination == config.callsign &&
-                selected->message.kind == Kind::Report) {
-                send(State::WaitingForAcknowledgment, calls + " R" + format_report(selected->snr_db), slot);
+            if (selected && is_direct_call(selected->message)) {
+                const bool has_report = selected->message.kind == Kind::Report;
+                send(has_report ? State::WaitingForAcknowledgment : State::WaitingForRogerReport,
+                     calls + (has_report ? " R" : " ") + format_report(selected->snr_db), slot);
                 qso->contact.start = selected->slot;
-                qso->contact.received = selected->message.value;
-            } else if (selected && answer_direct) {
-                send(State::WaitingForRogerReport, calls + " " + format_report(selected->snr_db), slot);
-                qso->contact.start = selected->slot;
+                if (has_report) qso->contact.received = selected->message.value;
             } else {
                 // Introduce an own special call in full before using its hash in reports.
                 send(State::WaitingForReport, detail::standard_callsign(config.callsign)
@@ -400,6 +437,12 @@ struct Transceiver::Impl {
         case Type::SetAuto:
             if (cmd.automatic != AutoMode::Off && !armed) throw std::runtime_error("Enable TX first");
             automatic = cmd.automatic;
+            if (automatic == AutoMode::Off && qso && qso->state == State::CallingCQ) {
+                // Finish a CQ already on the air as a single transmission.
+                qso.reset();
+                current_frame.reset();
+                if (!audio_started) clear_schedule(true);
+            }
             break;
         case Type::CallCQ:
         case Type::StartQso:
@@ -421,13 +464,19 @@ struct Transceiver::Impl {
                 });
                 if (item != recent.rend() && now - item->slot < 2 * slot_duration(mode)) cmd.selected = *item;
             }
-            if (cmd.selected && (cmd.selected->mode != mode ||
-                cmd.selected->message.source != cmd.peer ||
-                !std::isfinite(cmd.selected->frequency_hz) ||
-                cmd.selected->frequency_hz < 100 || cmd.selected->frequency_hz > 5200 ||
-                now - cmd.selected->slot >= 2 * slot_duration(mode) || cmd.selected->slot > now ||
-                cmd.selected->slot != slot_start(mode, cmd.selected->slot)))
-                throw std::invalid_argument("Selected decode is stale or does not match the station and mode");
+            if (cmd.selected) {
+                const auto& row = *cmd.selected;
+                if (row.mode != mode || row.message.source != cmd.peer || !std::isfinite(row.frequency_hz) ||
+                    row.frequency_hz < 100 || row.frequency_hz > 5200 ||
+                    row.slot > now || row.slot != slot_start(mode, row.slot))
+                    throw std::invalid_argument("Selected decode does not match the station, mode or slot");
+                const auto period = slot_duration(mode);
+                if (now - row.slot >= 2 * period) {
+                    // Start a new call on the opposite slot parity after the old exchange has aged out.
+                    cmd.tx_parity = parity(mode, row.slot + period);
+                    cmd.selected.reset();
+                }
+            }
             start_qso(std::move(cmd.peer), cmd.selected, cmd.tx_parity, now);
             return;
         }
@@ -458,21 +507,60 @@ struct Transceiver::Impl {
         const bool waiting_for_ft8_reply = qso && mode == Mode::FT8;
         if (row.slot > now || (!waiting_for_ft8_reply && now > next + nominal_start(mode) + late())) return;
         if (!qso) {
-            const bool direct = message.destination == config.callsign &&
-                (message.kind == Kind::Calls || message.kind == Kind::Locator || message.kind == Kind::Report);
             if (!scheduled && automatic == AutoMode::AnswerCQ && supported_peer(message.source) &&
-                (direct || (message.kind == Kind::CQ && !logbook->worked_recently(message.source, now))))
-                start_qso(message.source, row, std::nullopt, now, direct);
+                (is_direct_call(message) || (message.kind == Kind::CQ && !logbook->worked_recently(message.source, now))))
+                start_qso(message.source, row, std::nullopt, now);
             return;
         }
-        if (ignore_qso_replies.load() || !qso->waiting || row.slot != qso->last_sent + slot_duration(mode) ||
-            message.destination != config.callsign || (!qso->peer.empty() && message.source != qso->peer) ||
+        if (ignore_qso_replies.load() || message.destination != config.callsign ||
+            (!qso->peer.empty() && message.source != qso->peer) ||
             (qso->rx_hz && std::abs(row.frequency_hz - *qso->rx_hz) > 75.f)) return;
 
+        if (!expects_reply(message)) return;
+        if (mode == Mode::FT8) {
+            // The previous transmission may already have a retry scheduled.
+            if (qso->attempts == 0 || row.slot <= qso->last_sent || parity(mode, row.slot) == qso->parity ||
+                now >= next + slot_duration(mode)) return;
+        } else if (!qso->waiting || row.slot != qso->last_sent + slot_duration(mode)) {
+            return;
+        }
+
+        if (handed_off) {
+            // Keep the first eligible reply, or prefer a final 73 over another R+report.
+            if (!qso->reply_after_tx || message.kind == Kind::SignOff)
+                qso->reply_after_tx = std::move(row);
+            return;
+        }
+        apply_reply(row, next);
+    }
+
+    bool expects_reply(const Message& message) const
+    {
+        switch (qso->state) {
+        case State::CallingCQ:
+            return supported_peer(message.source) && is_direct_call(message);
+        case State::WaitingForReport:
+            return message.kind == Kind::Report;
+        case State::WaitingForRogerReport:
+            return message.kind == Kind::RogerReport;
+        case State::WaitingForAcknowledgment:
+            return message.kind == Kind::RR73 || message.kind == Kind::RRR;
+        case State::Closing:
+            return !qso->final_message && (message.kind == Kind::SignOff ||
+                (message.kind == Kind::RogerReport && qso->attempts < 4));
+        case State::Receiving:
+        case State::SendingFreeText:
+            return false;
+        }
+        return false;
+    }
+
+    void apply_reply(const Decode& row, Time slot)
+    {
+        const auto& message = row.message;
         const auto kind = message.kind;
         const auto state = qso->state;
-        if (state == State::CallingCQ && supported_peer(message.source) &&
-            (kind == Kind::Locator || kind == Kind::Report || kind == Kind::Calls)) {
+        if (state == State::CallingCQ) {
             if (config.reply_on_rx_frequency)
                 qso->tx_hz = std::clamp(static_cast<int>(std::lround(row.frequency_hz)), 200, 4900);
             qso->peer = message.source;
@@ -480,7 +568,7 @@ struct Transceiver::Impl {
             try {
                 send(kind == Kind::Report ? State::WaitingForAcknowledgment : State::WaitingForRogerReport,
                      qso->peer + " " + config.callsign + (kind == Kind::Report ? " R" : " ") +
-                         format_report(row.snr_db), next);
+                         format_report(row.snr_db), slot, QsoTransmission::Reply);
                 qso->contact.start = row.slot;
                 if (kind == Kind::Locator) qso->contact.locator = message.value;
                 if (kind == Kind::Report) qso->contact.received = message.value;
@@ -496,19 +584,20 @@ struct Transceiver::Impl {
             finish(Outcome::Completed, "73 received");
             return;
         }
+
         const std::string prefix = qso->peer + " " + config.callsign + " ";
-        if (state == State::WaitingForReport && kind == Kind::Report) {
-            send(State::WaitingForAcknowledgment, prefix + "R" + format_report(row.snr_db), next);
+        if (state == State::WaitingForReport) {
+            send(State::WaitingForAcknowledgment, prefix + "R" + format_report(row.snr_db), slot, QsoTransmission::Reply);
             qso->contact.received = message.value;
-        } else if (state == State::WaitingForRogerReport && kind == Kind::RogerReport) {
-            send(State::Closing, prefix + "RR73", next);
+        } else if (state == State::WaitingForRogerReport) {
+            send(State::Closing, prefix + "RR73", slot, QsoTransmission::Reply);
             qso->contact.received = message.value.substr(1);
-        } else if (state == State::WaitingForAcknowledgment && (kind == Kind::RR73 || kind == Kind::RRR)) {
-            send(State::Closing, prefix + "73", next, true);
-        } else if (state == State::Closing && kind == Kind::RogerReport && qso->attempts < 4) {
-            plan(next);
+        } else if (state == State::WaitingForAcknowledgment) {
+            send(State::Closing, prefix + "73", slot, QsoTransmission::FinalReply);
+        } else if (state == State::Closing) {
+            plan(slot, QsoTransmission::Reply);
         }
-        if (scheduled) qso->rx_hz = row.frequency_hz;
+        qso->rx_hz = row.frequency_hz;
     }
 
     void radio_failure(std::string reason)
@@ -545,7 +634,7 @@ struct Transceiver::Impl {
                 return;
             }
             if (!qso) {
-                finish(Outcome::Completed, "Freitext gesendet");
+                finish(Outcome::Completed, scheduled_cq() ? "CQ gesendet" : "Freitext gesendet");
                 return;
             }
             qso->last_sent = scheduled->slot;
@@ -573,6 +662,11 @@ struct Transceiver::Impl {
         if (qso && now >= qso->expiry && !handed_off) {
             finish(Outcome::Timeout, "QSO time limit reached");
             return;
+        }
+        if (qso && qso->reply_after_tx && !scheduled) {
+            const auto row = std::exchange(qso->reply_after_tx, std::nullopt);
+            if (expects_reply(row->message))
+                apply_reply(*row, std::max(row->slot + period, qso->last_sent + 2 * period));
         }
         if (qso && qso->waiting) {
             const auto receive_slot = qso->last_sent + period;
@@ -606,6 +700,8 @@ struct Transceiver::Impl {
             event.detail = "Audio and PTT cannot be ready within this slot";
             publish(std::move(event));
             if (qso) plan(next_slot(now, qso->parity));
+            else if (scheduled_cq())
+                schedule(next_slot(now, parity(mode, scheduled->slot)), scheduled->frame, tx_hz);
             else finish(Outcome::Timeout, "Freitext-Sendeslot verpasst");
             return;
         }

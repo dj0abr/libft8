@@ -47,7 +47,9 @@ Select **TX freigeben** (Arm TX) to enable the **Automatik** (Automatic mode)
 controls. **CQ- und Direktanrufe beantworten** (Answer CQ and direct calls)
 picks the first eligible CQ or direct call to your callsign and runs a QSO
 with that station. **Selbst CQ rufen** (Call CQ) calls CQ automatically.
-Double-click a recent decode to use its callsign and slot for a manual QSO.
+With automatic mode off, **CQ rufen** (Call CQ) sends one CQ and returns to
+receive. Double-click a recent decode, including a reply to your CQ, to use
+its callsign and slot for a manual QSO.
 **QSO abbrechen** (Abort QSO) stops audio, releases PTT, and switches off
 automatic operation.
 

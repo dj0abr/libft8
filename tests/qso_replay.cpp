@@ -78,6 +78,16 @@ struct Replay {
         await_event([](const auto& e) { return e.type == EventType::StateChanged && e.armed; }, "Arm");
     }
 
+    ft8::Event set_auto(ft8::AutoMode mode)
+    {
+        ft8::Command command{Type::SetAuto};
+        command.automatic = mode;
+        check(engine->command(command), "enqueue auto-mode change");
+        return await_event([&](const auto& e) {
+            return e.type == EventType::StateChanged && e.automatic == mode;
+        }, "auto-mode change");
+    }
+
     template<class Predicate>
     ft8::Event await_event(Predicate predicate, const std::string& description)
     {
@@ -102,8 +112,13 @@ struct Replay {
 
     ft8::Playback await_tx(int number, ft8::Kind kind, bool retry = false)
     {
+        clock.advance(slot(number) + nominal - 115ms + (retry ? late - 15ms : 0ms));
+        return take_tx(number, kind);
+    }
+
+    ft8::Playback take_tx(int number, ft8::Kind kind)
+    {
         const auto origin = slot(number);
-        clock.advance(origin + nominal - 115ms + (retry ? late - 15ms : 0ms));
         const auto deadline = steady_clock::now() + 2s;
         do {
             for (const auto& action : engine->take_radio_actions()) {
@@ -126,13 +141,23 @@ struct Replay {
         return action.frame->message;
     }
 
-    void complete_tx(const ft8::Playback& action)
+    void start_tx(const ft8::Playback& action)
     {
         const auto first_audio = std::max(action.audio_start, clock.origin + milliseconds(clock.elapsed_ms.load()));
         clock.advance(first_audio);
         check(engine->report_radio({action.id, ft8::RadioReport::Status::Started,
                                    first_audio, {}}), "TX start report");
         await_event([&](const auto& row) { return row.type == EventType::Tx && row.utc == action.slot; }, "Start TX");
+    }
+
+    ft8::Event complete_tx(const ft8::Playback& action)
+    {
+        start_tx(action);
+        return finish_tx(action);
+    }
+
+    ft8::Event finish_tx(const ft8::Playback& action)
+    {
         clock.advance(action.audio_end);
         check(engine->report_radio({action.id, ft8::RadioReport::Status::Completed, {}, {}}), "TX completion report");
         const auto kind = action.frame->message.kind;
@@ -142,9 +167,10 @@ struct Replay {
         }, "Complete TX");
         if (kind == ft8::Kind::SignOff || kind == ft8::Kind::Text)
             check(completion.outcome == ft8::Outcome::Completed, "Missing transmission completion");
+        return completion;
     }
 
-    std::string rx(int number, std::string_view message, std::string_view second = {}, int frequency_hz = 1500)
+    ft8::Decode rx(int number, std::string_view message, std::string_view second = {}, int frequency_hz = 1500)
     {
         const auto wave = ft8::encode(mode, message, frequency_hz);
         std::vector<ft8::Sample> pcm(ft8::sample_index(ft8::Time(period)));
@@ -182,7 +208,7 @@ struct Replay {
                 return row.rx && row.rx->slot == origin && row.rx->message.text == remaining;
             }, std::string(remaining));
         }
-        return received.rx->message.source;
+        return *received.rx;
     }
 
     void finished(ft8::Outcome outcome)
@@ -198,7 +224,7 @@ void calling(ft8::Mode mode)
 {
     Replay run(mode);
     run.arm();
-    run.cmd(Type::CallCQ);
+    run.set_auto(ft8::AutoMode::CallCQ);
     run.await_event([](const auto& e) { return e.state == ft8::State::CallingCQ; }, "CQ state");
     run.tx(0, ft8::Kind::CQ);
     run.rx(1, "K1ABC W9XYZ EN50");
@@ -217,7 +243,7 @@ void answering(ft8::Mode mode)
     automatic.automatic = ft8::AutoMode::AnswerCQ;
     check(run.engine->command(automatic), "auto-answer queue");
     run.await_event([](const auto& e) { return e.automatic == ft8::AutoMode::AnswerCQ; }, "auto-answer state");
-    const auto peer = run.rx(0, "CQ W9XYZ EN50", "CQ N0ABC EM00");
+    const auto peer = run.rx(0, "CQ W9XYZ EN50", "CQ N0ABC EM00").message.source;
     check(run.tx(1, ft8::Kind::Locator).destination == peer, "Answer must go to the first decoded CQ");
     const int frequency_hz = peer == "W9XYZ" ? 1500 : 1950;
     run.rx(2, "K1ABC " + peer + " -10", {}, frequency_hz);
@@ -298,6 +324,90 @@ void direct_answer(ft8::Mode mode, std::string_view incoming, bool has_report)
     }
 }
 
+void manual_cq(ft8::Mode mode)
+{
+    Replay run(mode);
+    run.arm();
+    ft8::Command cq{Type::CallCQ};
+    cq.tx_parity = 1;
+    check(run.engine->command(cq), "enqueue one CQ with odd parity");
+
+    run.await_event([](const auto& e) {
+        return e.type == EventType::StateChanged && e.state == ft8::State::CallingCQ;
+    }, "manual CQ queued");
+    run.clock.advance(run.slot(1) + run.nominal + run.late);
+    run.await_event([](const auto& e) { return e.type == EventType::SlotMissed; }, "first manual CQ slot missed");
+    const auto completion = run.complete_tx(run.await_tx(3, ft8::Kind::CQ));
+    check(completion.state == ft8::State::Receiving && completion.armed &&
+          completion.automatic == ft8::AutoMode::Off, "Manual CQ must return to RX after one transmission");
+
+    const auto next = run.slot(5) + run.nominal - 115ms;
+    run.clock.advance(next);
+    run.cmd(Type::ArmTx);
+    const auto idle = run.await_event([&](const auto& e) {
+        return e.type == EventType::StateChanged && e.utc == next;
+    }, "manual CQ next transmit slot");
+    check(idle.state == ft8::State::Receiving && run.engine->take_radio_actions().empty(),
+          "Manual CQ repeated without an answer");
+}
+
+void manual_direct_answer(ft8::Mode mode)
+{
+    Replay run(mode, "DJ0ABR");
+    run.arm();
+    run.cmd(Type::CallCQ);
+    run.tx(0, ft8::Kind::CQ);
+
+    auto selected = run.rx(1, "DJ0ABR R8LCA MO27");
+    selected.snr_db = 20;
+    const auto next = run.slot(2) + run.nominal - 115ms;
+    run.clock.advance(next);
+    run.cmd(Type::ArmTx);
+    const auto idle = run.await_event([&](const auto& e) {
+        return e.type == EventType::StateChanged && e.utc == next;
+    }, "manual CQ response slot");
+    check(idle.state == ft8::State::Receiving && run.engine->take_radio_actions().empty(),
+          "A response to manual CQ must wait for operator selection");
+
+    ft8::Command start{Type::StartQso};
+    start.peer = "R8LCA";
+    start.selected = std::move(selected);
+    check(run.engine->command(start), "enqueue selected reply to manual CQ");
+
+    check(run.tx(2, ft8::Kind::Report).text == "R8LCA DJ0ABR +20",
+          "Manual reply must use the SNR of the selected directed call");
+    run.rx(3, "DJ0ABR R8LCA R-12");
+    run.tx(4, ft8::Kind::RR73);
+    run.rx(5, "DJ0ABR R8LCA 73");
+    run.finished(ft8::Outcome::Completed);
+}
+
+void call_from_old_decode(ft8::Mode mode)
+{
+    const ft8::Time received(12h + 25min + 30s);
+    Replay run(mode, "DJ0ABR", {}, received);
+    run.arm();
+    run.clock.advance(received + 58s);
+
+    ft8::Command start{Type::StartQso};
+    start.peer = "RD4AAK";
+    ft8::Decode selected;
+    selected.mode = mode;
+    selected.slot = received;
+    selected.message = ft8::parse_message("DJ0ABR RD4AAK -05");
+    selected.snr_db = -4;
+    selected.frequency_hz = 1104;
+    start.selected = selected;
+    check(run.engine->command(start), "enqueue call from an older decode");
+    run.await_event([](const auto& e) {
+        return e.type == EventType::StateChanged && e.state == ft8::State::WaitingForReport;
+    }, "fresh exchange with the station from the old decode");
+
+    const auto first = mode == ft8::Mode::FT4 ? 9 : 5;
+    check(run.tx(first, ft8::Kind::Locator).destination == "RD4AAK",
+          "Call must use the first available slot opposite to the selected decode");
+}
+
 void learn_hash(ft8::Mode mode)
 {
     // An unknown hash stays unresolved until the receiver decodes a full call.
@@ -337,7 +447,7 @@ void special_calling(ft8::Mode mode, const std::string& own)
 {
     Replay run(mode, own);
     run.arm();
-    run.cmd(Type::CallCQ);
+    run.set_auto(ft8::AutoMode::CallCQ);
     run.await_event([](const auto& e) { return e.state == ft8::State::CallingCQ; }, "special CQ");
     check(run.tx(0, ft8::Kind::CQ).text == "CQ " + own, "Special CQ transmitted a shortened call");
     run.rx(1, "<" + own + "> W9XYZ EN50");
@@ -368,7 +478,7 @@ void standard_calling_special_peer(ft8::Mode mode, const std::string& peer)
 {
     Replay run(mode);
     run.arm();
-    run.cmd(Type::CallCQ);
+    run.set_auto(ft8::AutoMode::CallCQ);
     run.await_event([](const auto& e) { return e.state == ft8::State::CallingCQ; }, "standard CQ");
     run.tx(0, ft8::Kind::CQ);
     run.rx(1, "<K1ABC> " + peer);
@@ -456,13 +566,13 @@ void logged_auto_reply(ft8::Mode mode)
               adif.find("<GRIDSQUARE:4>EN50") != std::string::npos &&
               adif.find("<RST_RCVD:3>-10") != std::string::npos, "ADIF lacks actual QSO data");
 
-        check(run.rx(6, "CQ W9XYZ EN50", "CQ W6LAA DM04") == "W9XYZ", "Worked call must be decoded first in the test");
+        check(run.rx(6, "CQ W9XYZ EN50", "CQ W6LAA DM04").message.source == "W9XYZ", "Worked call must be decoded first in the test");
         check(run.tx(7, ft8::Kind::Locator).destination == "W6LAA", "Must skip the recent call within the same slot");
     }
     {
         Replay restarted(mode, "K1ABC", path, ft8::Time(13h));
         enable(restarted);
-        check(restarted.rx(0, "CQ W9XYZ EN50", "CQ W6LAA DM04") == "W9XYZ", "Expected recent call first after restart");
+        check(restarted.rx(0, "CQ W9XYZ EN50", "CQ W6LAA DM04").message.source == "W9XYZ", "Expected recent call first after restart");
         check(restarted.tx(1, ft8::Kind::Locator).destination == "W6LAA", "Must skip logged station after restart");
     }
     {
@@ -489,6 +599,42 @@ void logged_auto_reply(ft8::Mode mode)
     }
 }
 
+ft8::Decode late_ft8_rx(Replay& run, int number, std::string_view message, milliseconds arrival)
+{
+    const auto origin = run.slot(number);
+    const auto wave = ft8::encode(run.mode, message, 1500);
+    constexpr std::size_t final_cutoff = 172800;
+    std::vector<ft8::Sample> pcm(final_cutoff);
+    std::copy(wave.samples.begin(), wave.samples.end(),
+              pcm.begin() + ft8::sample_index(ft8::Time(run.nominal)));
+
+    run.clock.advance(run.slot(number + 1) + arrival);
+    const auto begin = ft8::sample_index(origin);
+    for (std::size_t offset = 0; offset < pcm.size(); offset += ft8::sample_rate) {
+        const auto count = std::min<std::size_t>(ft8::sample_rate, pcm.size() - offset);
+        check(run.engine->submit_audio(begin + offset, std::span(pcm).subspan(offset, count)),
+              "late PCM input rejected");
+    }
+    const auto row = run.await_event([&](const auto& e) {
+        return e.rx && e.utc == origin && e.rx->message.text == message;
+    }, std::string(message));
+    check(row.rx->pass == 50, "late message should have been decoded in the final pass");
+    return *row.rx;
+}
+
+ft8::Playback take_late_ft8_reply(Replay& run, int number, ft8::Kind kind)
+{
+    run.clock.advance(run.slot(number) + 720ms);
+    const auto reply = run.take_tx(number, kind);
+    check(reply.audio_start > run.slot(number) + run.nominal + run.late, "must move the waveform after a late decode");
+    check(reply.latest_audio_start <= run.slot(number) + run.nominal + 1s && reply.ptt_deadline <= run.slot(number + 1),
+          "late reply must stay in its own slot and within the allowed delay");
+    check(ft8::playback_offset(reply, reply.audio_start) == 0 &&
+          ft8::sample_index(ft8::Time(reply.audio_end - reply.audio_start)) ==
+              static_cast<std::int64_t>(reply.frame->samples.size()), "late reply must preserve the full waveform");
+    return reply;
+}
+
 void late_ft8_report()
 {
     Replay run(ft8::Mode::FT8);
@@ -499,55 +645,122 @@ void late_ft8_report()
     run.await_event([](const auto& e) { return e.state == ft8::State::WaitingForReport; }, "initial QSO state");
     run.tx(0, ft8::Kind::Locator);
 
-    const auto origin = run.slot(1);
-    const auto wave = ft8::encode(run.mode, "K1ABC W9XYZ -12", 1500);
-    constexpr std::size_t final_cutoff = 172800;
-    std::vector<ft8::Sample> pcm(final_cutoff);
-    std::copy(wave.samples.begin(), wave.samples.end(),
-              pcm.begin() + ft8::sample_index(ft8::Time(run.nominal)));
-
     // The complete receive slot reaches the decoder after the immediate TX window.
-    run.clock.advance(run.slot(2) + 700ms);
-    const auto begin = ft8::sample_index(origin);
-    for (std::size_t offset = 0; offset < pcm.size(); offset += ft8::sample_rate) {
-        const auto count = std::min<std::size_t>(ft8::sample_rate, pcm.size() - offset);
-        check(run.engine->submit_audio(begin + offset, std::span(pcm).subspan(offset, count)),
-              "late PCM input rejected");
-    }
-    const auto row = run.await_event([&](const auto& e) {
-        return e.rx && e.utc == origin && e.rx->message.kind == ft8::Kind::Report;
-    }, "late final-pass report");
-    check(row.rx->pass == 50, "late report should have been decoded in the final pass");
+    late_ft8_rx(run, 1, "K1ABC W9XYZ -12", 700ms);
     run.await_event([](const auto& e) {
         return e.type == EventType::StateChanged && e.state == ft8::State::WaitingForAcknowledgment;
     }, "late report advancing to acknowledgment");
-    check(run.engine->take_radio_actions().empty(), "unexpected transmission in the missed slot");
-    const auto response = run.tx(4, ft8::Kind::RogerReport);
-    check(response.destination == "W9XYZ", "late response addressed to the wrong station");
+    const auto response = take_late_ft8_reply(run, 2, ft8::Kind::RogerReport);
+    check(response.frame->message.destination == "W9XYZ", "late response addressed to the wrong station");
+    run.complete_tx(response);
+}
+
+void ft8_start_r_report(Replay& run)
+{
+    run.arm();
+    ft8::Command start(Type::StartQso);
+    start.peer = "RV3DBK";
+    ft8::Decode selected;
+    selected.mode = ft8::Mode::FT8;
+    selected.slot = run.slot(0);
+    selected.message = ft8::parse_message("DJ0ABR RV3DBK -01");
+    selected.snr_db = -5;
+    selected.frequency_hz = 1500;
+    start.selected = selected;
+    check(run.engine->command(start), "R-report QSO queue");
+    check(run.tx(1, ft8::Kind::RogerReport).text == "RV3DBK DJ0ABR R-05", "R-report sent to wrong station");
+}
+
+void ft8_ack_replaces_retry()
+{
+    Replay run(ft8::Mode::FT8, "DJ0ABR");
+    ft8_start_r_report(run);
+
+    // The first RX slot yields no decode and the immediate repeat is skipped.
+    // The peer repeats RR73 in the following RX slot while a retry is pending.
+    run.rx(4, "DJ0ABR RV3DBK RR73");
+    check(run.tx(5, ft8::Kind::SignOff).text == "RV3DBK DJ0ABR 73", "77-bit sign-off after repeated RR73");
+}
+
+void ft8_late_ack_same_slot()
+{
+    Replay run(ft8::Mode::FT8, "DJ0ABR");
+    ft8_start_r_report(run);
+
+    late_ft8_rx(run, 2, "DJ0ABR RV3DBK RR73", 700ms);
+    run.await_event([](const auto& e) {
+        return e.type == EventType::StateChanged && e.state == ft8::State::Closing;
+    }, "late RR73 advancing to sign-off");
+    run.complete_tx(take_late_ft8_reply(run, 3, ft8::Kind::SignOff));
+}
+
+void ft8_ack_during_retry()
+{
+    Replay run(ft8::Mode::FT8, "DJ0ABR");
+    ft8_start_r_report(run);
+    const auto repeat = run.await_tx(5, ft8::Kind::RogerReport);
+    run.start_tx(repeat);
+
+    late_ft8_rx(run, 4, "DJ0ABR RV3DBK RR73", 550ms);
+    check(run.engine->take_radio_actions().empty(), "do not overlap the started R-report");
+    run.finish_tx(repeat);
+    check(run.tx(7, ft8::Kind::SignOff).text == "RV3DBK DJ0ABR 73", "late acknowledgment must survive the retry");
+}
+
+void late_ft8_cq_exchange()
+{
+    Replay run(ft8::Mode::FT8);
+    run.arm();
+    run.set_auto(ft8::AutoMode::CallCQ);
+    run.tx(0, ft8::Kind::CQ);
+
+    // The response to CQ appears in the next RX slot after a planned retry missed its window.
+    late_ft8_rx(run, 3, "K1ABC W9XYZ EN50", 700ms);
+    run.await_event([](const auto& e) {
+        return e.type == EventType::StateChanged && e.state == ft8::State::WaitingForRogerReport;
+    }, "late CQ response selecting a QSO partner");
+    const auto report = take_late_ft8_reply(run, 4, ft8::Kind::Report);
+    check(report.frame->message.destination == "W9XYZ", "late CQ response must replace CQ retry");
+    run.complete_tx(report);
+
+    late_ft8_rx(run, 5, "K1ABC W9XYZ R-12", 700ms);
+    run.await_event([](const auto& e) {
+        return e.type == EventType::StateChanged && e.state == ft8::State::Closing;
+    }, "late R+report advancing to RR73");
+    run.complete_tx(take_late_ft8_reply(run, 6, ft8::Kind::RR73));
+    late_ft8_rx(run, 7, "K1ABC W9XYZ 73", 700ms);
+    run.finished(ft8::Outcome::Completed);
 }
 
 void timeout()
 {
     Replay run(ft8::Mode::FT4);
     run.arm();
-    run.cmd(Type::CallCQ);
+    run.set_auto(ft8::AutoMode::CallCQ);
     run.await_event([](const auto& e) { return e.state == ft8::State::CallingCQ; }, "CQ state");
     run.tx(0, ft8::Kind::CQ);
     for (const auto number : {2, 4, 6}) run.tx(number, ft8::Kind::CQ, true);
     run.clock.advance(run.slot(8) + 300ms);
     run.finished(ft8::Outcome::Timeout);
     check(run.engine->take_radio_actions().empty(), "Unexpected fourth retry");
+    run.tx(9, ft8::Kind::CQ);
+    const auto idle = run.set_auto(ft8::AutoMode::Off);
+    check(idle.state == ft8::State::Receiving && idle.armed,
+          "Disabling automatic CQ must stop a pending retry and preserve TX authorization");
 }
 } // namespace
 
 int main()
 try {
     for (auto mode : {ft8::Mode::FT4, ft8::Mode::FT8}) {
+        manual_cq(mode);
         calling(mode);
         answering(mode);
         direct_answer(mode, "DJ0ABR DL1ABC", false);
         direct_answer(mode, "DJ0ABR DL1ABC JO43", false);
         direct_answer(mode, "DJ0ABR DL1ABC -12", true);
+        manual_direct_answer(mode);
+        call_from_old_decode(mode);
         free_text(mode);
         std::cout << "FT" << static_cast<int>(mode) << " one-slot free text passed\n";
         std::cout << "FT" << static_cast<int>(mode) << " directed calls passed\n";
@@ -566,10 +779,15 @@ try {
     }
     for (auto mode : {ft8::Mode::FT4, ft8::Mode::FT8}) logged_auto_reply(mode);
     std::cout << "ADIF and auto-answer filtering across restart and expiry passed in both modes\n";
+    ft8_ack_replaces_retry();
+    ft8_late_ack_same_slot();
+    ft8_ack_during_retry();
+    std::cout << "FT8 RR73 replaced a planned retry and advanced to 73 with late decodes\n";
     late_ft8_report();
-    std::cout << "Late FT8 report advanced the QSO in the next slot of the same parity\n";
+    late_ft8_cq_exchange();
+    std::cout << "Late FT8 replies advanced the full exchange and preserved their waveforms\n";
     timeout();
-    std::cout << "Exactly three retries and return to RX passed\n";
+    std::cout << "Automatic CQ retry limit, restart and return to RX passed\n";
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

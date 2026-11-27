@@ -62,6 +62,7 @@ if(BUILD_TESTING)
   target_include_directories(logbook-test PRIVATE src)
   target_link_libraries(logbook-test PRIVATE libft8::libft8)
   add_test(NAME logbook COMMAND logbook-test)
-  set_tests_properties(engine qso-replay logbook PROPERTIES TIMEOUT 30)
+  set_tests_properties(engine logbook PROPERTIES TIMEOUT 30)
+  set_tests_properties(qso-replay PROPERTIES TIMEOUT 60)
 endif()
 

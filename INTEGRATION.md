@@ -61,7 +61,7 @@ clock to be synchronized to UTC.
 | Call | Usage |
 | --- | --- |
 | `command(Command{Type::ArmTx})` | Arm TX. `DisarmTx` disables TX and aborts the current QSO. `Type` is `ft8::Command::Type`. |
-| `CallCQ`, `StartQso`, `Abort` | Call CQ, call a specific station, or abort the QSO. For `StartQso`, set `peer` or provide a recent `Decode` in `selected`. |
+| `CallCQ`, `StartQso`, `Abort` | Call CQ, call a specific station, or abort the QSO. With automatic mode off, `CallCQ` sends once and returns to receive. Use `StartQso` to select a reply. Set `peer` or provide a `Decode` in `selected`. For older decodes, `StartQso` starts a fresh call in a slot opposite to the selected station's slot. |
 | `SetAuto` | Set `automatic` to `Off`, `CallCQ`, or `AnswerCQ`. `AnswerCQ` responds to CQs and direct calls to your callsign. |
 | `SetMode`, `SetTxFrequency` | Set `mode` or `tx_hz` to change the operating mode or TX audio frequency. Changing modes ends the current QSO. Change the audio frequency between QSOs. |
 | `SetDialFrequency` | Set `dial_frequency_hz` to the actual RF dial frequency in Hz for the next QSO. Use `0` if the frequency is unknown. |
