@@ -49,20 +49,23 @@ struct Replay {
     const milliseconds period;
     const milliseconds nominal;
     const milliseconds late;
+    const milliseconds lead;
     std::unique_ptr<ft8::Transceiver> engine;
     std::vector<ft8::Event> events;
 
     explicit Replay(ft8::Mode requested, std::string own = "K1ABC",
-                    std::filesystem::path log = {}, ft8::Time start = ft8::Time(12h))
+                    std::filesystem::path log = {}, ft8::Time start = ft8::Time(12h),
+                    milliseconds ptt_lead = 120ms)
         : clock{.origin = start}, mode(requested), period(ft8::slot_duration(mode)),
           nominal(mode == ft8::Mode::FT4 ? 300ms : 500ms),
-          late(mode == ft8::Mode::FT4 ? 100ms : 180ms)
+          late(mode == ft8::Mode::FT4 ? 100ms : 180ms), lead(ptt_lead)
     {
         ft8::Config config;
         config.callsign = std::move(own);
         config.locator = "FN42";
         config.mode = mode;
         config.decode = {600, 2600, 2};
+        config.ptt_lead_ms = static_cast<int>(lead.count());
         config.dial_frequency_hz = 14074000;
         config.adif_log_path = log.empty() ? temp.path / "qso.adi" : std::move(log);
         engine = clock.make(config);
@@ -112,7 +115,7 @@ struct Replay {
 
     ft8::Playback await_tx(int number, ft8::Kind kind, bool retry = false)
     {
-        clock.advance(slot(number) + nominal - 115ms + (retry ? late - 15ms : 0ms));
+        clock.advance(slot(number) + nominal - lead + 5ms + (retry ? late - 15ms : 0ms));
         return take_tx(number, kind);
     }
 
@@ -622,9 +625,9 @@ ft8::Decode late_ft8_rx(Replay& run, int number, std::string_view message, milli
     return *row.rx;
 }
 
-ft8::Playback take_late_ft8_reply(Replay& run, int number, ft8::Kind kind)
+ft8::Playback take_late_ft8_reply(Replay& run, int number, ft8::Kind kind, milliseconds arrival = 700ms)
 {
-    run.clock.advance(run.slot(number) + 720ms);
+    run.clock.advance(run.slot(number) + arrival + 20ms);
     const auto reply = run.take_tx(number, kind);
     check(reply.audio_start > run.slot(number) + run.nominal + run.late, "must move the waveform after a late decode");
     check(reply.latest_audio_start <= run.slot(number) + run.nominal + 1s && reply.ptt_deadline <= run.slot(number + 1),
@@ -633,6 +636,22 @@ ft8::Playback take_late_ft8_reply(Replay& run, int number, ft8::Kind kind)
           ft8::sample_index(ft8::Time(reply.audio_end - reply.audio_start)) ==
               static_cast<std::int64_t>(reply.frame->samples.size()), "late reply must preserve the full waveform");
     return reply;
+}
+
+void late_ft8_auto_answer(std::string_view message, ft8::Kind kind, ft8::State state)
+{
+    Replay run(ft8::Mode::FT8, "K1ABC", {}, ft8::Time(12h), 280ms);
+    run.arm();
+    run.set_auto(ft8::AutoMode::AnswerCQ);
+
+    constexpr auto arrival = 800ms;
+    late_ft8_rx(run, 0, message, arrival);
+    run.await_event([&](const auto& e) {
+        return e.type == EventType::StateChanged && e.state == state;
+    }, "automatic reply to a late FT8 decode");
+    const auto reply = take_late_ft8_reply(run, 1, kind, arrival);
+    check(reply.frame->message.destination == "W9XYZ", "late automatic reply selected the wrong station");
+    run.complete_tx(reply);
 }
 
 void late_ft8_report()
@@ -783,6 +802,8 @@ try {
     ft8_late_ack_same_slot();
     ft8_ack_during_retry();
     std::cout << "FT8 RR73 replaced a planned retry and advanced to 73 with late decodes\n";
+    late_ft8_auto_answer("CQ W9XYZ EN50", ft8::Kind::Locator, ft8::State::WaitingForReport);
+    late_ft8_auto_answer("K1ABC W9XYZ EN50", ft8::Kind::Report, ft8::State::WaitingForRogerReport);
     late_ft8_report();
     late_ft8_cq_exchange();
     std::cout << "Late FT8 replies advanced the full exchange and preserved their waveforms\n";

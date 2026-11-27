@@ -293,13 +293,17 @@ struct Transceiver::Impl {
         audio_started = false;
     }
 
+    milliseconds reply_lead() const
+    {
+        return milliseconds(config.ptt_lead_ms) + 2 * tick_period;
+    }
+
     void plan(Time slot, QsoTransmission transmission = QsoTransmission::Initial)
     {
         auto delay = 0ms;
         if (mode == Mode::FT8 && transmission != QsoTransmission::Initial) {
             const auto now = clock().first;
-            const auto lead = milliseconds(config.ptt_lead_ms);
-            const auto extra = ceil<milliseconds>(now + lead + 2 * tick_period - (slot + nominal_start(mode)));
+            const auto extra = ceil<milliseconds>(now + reply_lead() - (slot + nominal_start(mode)));
             if (extra > ft8_reply_delay) {
                 slot = next_slot(now, qso->parity);
             } else if (extra > late()) {
@@ -387,13 +391,15 @@ struct Transceiver::Impl {
             if (selected && is_direct_call(selected->message)) {
                 const bool has_report = selected->message.kind == Kind::Report;
                 send(has_report ? State::WaitingForAcknowledgment : State::WaitingForRogerReport,
-                     calls + (has_report ? " R" : " ") + format_report(selected->snr_db), slot);
+                     calls + (has_report ? " R" : " ") + format_report(selected->snr_db), slot,
+                     QsoTransmission::Reply);
                 qso->contact.start = selected->slot;
                 if (has_report) qso->contact.received = selected->message.value;
             } else {
                 // Introduce an own special call in full before using its hash in reports.
                 send(State::WaitingForReport, detail::standard_callsign(config.callsign)
-                    ? calls + " " + config.locator.substr(0, 4) : calls, slot);
+                    ? calls + " " + config.locator.substr(0, 4) : calls, slot,
+                    selected ? QsoTransmission::Reply : QsoTransmission::Initial);
             }
         } catch (...) {
             qso.reset();
@@ -504,9 +510,9 @@ struct Transceiver::Impl {
             !std::isfinite(row.frequency_hz) || row.frequency_hz < 100.f || row.frequency_hz > 5200.f ||
             (row.ap != 0 && row.quality < 0.17f)) return;
         const auto next = row.slot + slot_duration(mode);
-        const bool waiting_for_ft8_reply = qso && mode == Mode::FT8;
-        if (row.slot > now || (!waiting_for_ft8_reply && now > next + nominal_start(mode) + late())) return;
+        if (row.slot > now || (mode == Mode::FT4 && now > next + nominal_start(mode) + late())) return;
         if (!qso) {
+            if (mode == Mode::FT8 && now + reply_lead() > next + nominal_start(mode) + ft8_reply_delay) return;
             if (!scheduled && automatic == AutoMode::AnswerCQ && supported_peer(message.source) &&
                 (is_direct_call(message) || (message.kind == Kind::CQ && !logbook->worked_recently(message.source, now))))
                 start_qso(message.source, row, std::nullopt, now);
