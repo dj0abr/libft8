@@ -159,14 +159,22 @@ void Config::validate() const
 {
     detail::validate_mode(mode);
     detail::validate_decode(decode);
-    if (!detail::callsign_valid(callsign) || !detail::locator_valid(locator))
+    if ((!callsign.empty() || !locator.empty()) &&
+        (!detail::callsign_valid(callsign) || !detail::locator_valid(locator)))
         throw std::invalid_argument("Invalid callsign or Maidenhead locator");
     if (tx_hz < 200 || tx_hz > 4900 || ptt_lead_ms < 0 || ptt_lead_ms > 1000 ||
         ft4_late_ms < 0 || ft4_late_ms > 200 || ft8_late_ms < 0 || ft8_late_ms > 400 ||
         qso_timeout_seconds < 30 || qso_timeout_seconds > 3600)
         throw std::invalid_argument("TX offset, PTT lead or timeout out of range");
-    if (adif_log_path.empty()) throw std::invalid_argument("ADIF log path is empty");
-    if (dial_frequency_hz < 0) throw std::invalid_argument("Dial frequency must be non-negative");
+    if (dial_frequency_hz < 0 || rx_dial_frequency_hz < 0)
+        throw std::invalid_argument("Dial frequencies must be non-negative");
+    const auto valid_adif_text = [](const std::string& text) {
+        return text.size() <= 32 && std::all_of(text.begin(), text.end(), [](unsigned char c) {
+            return c >= 32 && c <= 126 && c != '<' && c != '>';
+        });
+    };
+    if (!valid_adif_text(prop_mode) || !valid_adif_text(sat_name) || (!sat_name.empty() && prop_mode != "SAT"))
+        throw std::invalid_argument("Invalid ADIF propagation mode or satellite name");
 }
 
 Config Config::load(const std::filesystem::path& path)
@@ -192,12 +200,15 @@ Config Config::load(const std::filesystem::path& path)
     value.use_ap = json.value("use_ap", value.use_ap);
     value.adif_log_path = json.value("adif_log_path", value.adif_log_path.string());
     value.dial_frequency_hz = json.value("dial_frequency_hz", value.dial_frequency_hz);
+    value.rx_dial_frequency_hz = json.value("rx_dial_frequency_hz", value.rx_dial_frequency_hz);
+    value.prop_mode = detail::canonical(json.value("prop_mode", std::string{}));
+    value.sat_name = detail::canonical(json.value("sat_name", std::string{}));
     value.qrz_api_key = json.value("qrz_api_key", std::string{});
     if (const auto first = value.qrz_api_key.find_first_not_of(" \r\n\t"); first != std::string::npos)
         value.qrz_api_key = value.qrz_api_key.substr(first, value.qrz_api_key.find_last_not_of(" \r\n\t") - first + 1);
     else value.qrz_api_key.clear();
     value.validate();
-    if (value.adif_log_path.is_relative())
+    if (!value.adif_log_path.empty() && value.adif_log_path.is_relative())
         value.adif_log_path = std::filesystem::absolute(path).parent_path() / value.adif_log_path;
     return value;
 }

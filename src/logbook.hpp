@@ -19,6 +19,7 @@ struct Contact {
     Time end{};
     Mode mode = Mode::FT8;
     std::int64_t dial_frequency_hz = 0;
+    std::int64_t rx_dial_frequency_hz = 0;
 };
 
 std::string_view adif_band(std::int64_t hz);
@@ -47,6 +48,8 @@ private:
     const std::string own_;
     const std::string locator_;
     const std::string qrz_key_;
+    const std::string prop_mode_;
+    const std::string sat_name_;
     const Notify notify_;
     const Upload upload_;
     std::unordered_map<std::string, Time> worked_;

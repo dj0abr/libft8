@@ -17,6 +17,8 @@ try {
     const auto boundary = ft8::Time(15s);
     check(ft8::slot_start(ft8::Mode::FT4, boundary + 9s) == boundary + 7500ms, "FT4 slot");
     check(ft8::sample_index(ft8::sample_time(12345678911)) == 12345678911, "sample time roundtrip");
+    const auto distant = ft8::Time(std::chrono::seconds(5'000'000'000LL) + 100ms);
+    check(ft8::sample_time(ft8::sample_index(distant)) == distant, "sample time with large UTC value");
     check(ft8::parse_message("CQ DX <K1ABC> FN42").source == "K1ABC", "CQ modifier");
     check(ft8::parse_message("K1ABC W9XYZ R-15").kind == ft8::Kind::RogerReport, "R+report");
     check(ft8::parse_message("K1ABC W9XYZ RR73").kind == ft8::Kind::RR73, "RR73 vs locator");
@@ -46,6 +48,26 @@ try {
             if (event.type == ft8::Event::Type::CommandRejected) return true;
         return false;
     }, 1s), "unarmed CQ must be rejected");
+    {
+        ft8::Config receive_config;
+        receive_config.adif_log_path.clear();
+        ft8::Transceiver receiver(receive_config);
+        ft8::Command arm(Type::ArmTx);
+        arm.request_id = 18;
+        check(receiver.command(arm), "receive-only arm queue");
+        check(await([&] {
+            for (const auto& event : receiver.take_events())
+                if (event.type == ft8::Event::Type::CommandRejected && event.request_id == 18)
+                    return !event.armed;
+            return false;
+        }, 1s), "receive-only mode must reject TX arming");
+    }
+    check(engine.reset_receive(12), "RX reset enqueue");
+    check(await([&] {
+        for (const auto& event : engine.take_events())
+            if (event.type == ft8::Event::Type::ReceiveReset && event.request_id == 12) return true;
+        return false;
+    }, 1s), "RX reset event");
     check(engine.command(ft8::Command{Type::ArmTx}) && engine.command(ft8::Command{Type::CallCQ}), "armed CQ");
     std::optional<ft8::Playback> tx;
     check(await([&] {
@@ -55,7 +77,14 @@ try {
         return tx.has_value();
     }, 9s), "scheduler missed its CQ slot");
     check(tx->frame->message.text == "CQ K1ABC FN42", "scheduled CQ waveform");
-    check(engine.command(ft8::Command{Type::Abort}), "abort submission");
+    ft8::Command abort{Type::Abort};
+    abort.request_id = 43;
+    check(engine.command(abort), "abort submission");
+    check(await([&] {
+        for (const auto& event : engine.take_events())
+            if (event.type == ft8::Event::Type::CommandApplied && event.request_id == 43) return true;
+        return false;
+    }, 1s), "abort acknowledgement");
     check(await([&] {
         for (auto action : engine.take_radio_actions())
             if (action.type == ft8::RadioAction::Type::Cancel && action.tx.id == tx->id) return true;

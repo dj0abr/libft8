@@ -43,7 +43,7 @@ void on_result(const char* text, int length, int snr, float dt, float freq, floa
         const std::string_view decoded(text, static_cast<std::size_t>(length));
         auto message = free_text ? ft8::Message{std::string(decoded), {}, {}, ft8::Kind::Text, {}}
                                  : ft8::parse_message(decoded);
-        ctx.sink({ctx.utc, ctx.mode, std::move(message), snr, dt, freq, sync, quality, ap, ctx.phase});
+        ctx.sink({ctx.utc, ctx.mode, std::move(message), snr, dt, freq, sync, quality, ap, ctx.phase, {}});
     } catch (...) {
         ctx.error = std::current_exception();
     }
@@ -70,8 +70,18 @@ Time slot_start(Mode mode, Time utc)
 }
 
 using SampleTicks = duration<std::int64_t, std::ratio<1, sample_rate>>;
-std::int64_t sample_index(Time utc) { return round<SampleTicks>(utc.time_since_epoch()).count(); }
-Time sample_time(std::int64_t index) { return Time(round<Time::duration>(SampleTicks(index))); }
+std::int64_t sample_index(Time utc)
+{
+    const auto whole = duration_cast<seconds>(utc.time_since_epoch());
+    return whole.count() * sample_rate + round<SampleTicks>(utc.time_since_epoch() - whole).count();
+}
+
+Time sample_time(std::int64_t index)
+{
+    const auto whole = seconds(index / sample_rate);
+    const auto remainder = round<Time::duration>(SampleTicks(index % sample_rate));
+    return Time(whole + remainder);
+}
 
 std::optional<std::size_t> playback_offset(const Playback& tx, Time first_audio)
 {

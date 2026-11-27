@@ -52,6 +52,7 @@ struct Decode {
     float quality = 0;
     int ap = 0;
     int pass = 0;
+    std::optional<bool> worked_recently;
 };
 
 struct Encoded {
@@ -66,6 +67,7 @@ struct DecodeOptions {
 };
 
 struct Config {
+    // Leave callsign and locator empty for receive-only operation.
     std::string callsign;
     std::string locator;
     Mode mode = Mode::FT8;
@@ -80,6 +82,10 @@ struct Config {
     std::filesystem::path adif_log_path = "libft8.adi";
     std::string qrz_api_key;
     std::int64_t dial_frequency_hz = 0;
+
+    std::int64_t rx_dial_frequency_hz = 0;
+    std::string prop_mode;
+    std::string sat_name;
 
     static Config load(const std::filesystem::path& path);
     void validate() const;
@@ -104,6 +110,10 @@ struct Command {
     std::optional<Decode> selected;
     std::optional<unsigned> tx_parity;
     std::int64_t dial_frequency_hz = 0;
+    // For SetDialFrequency: omitted keeps the existing RX frequency; zero clears it.
+    std::optional<std::int64_t> rx_dial_frequency_hz;
+    // A nonzero ID is echoed in CommandApplied or CommandRejected.
+    std::uint64_t request_id = 0;
 };
 
 struct Playback {
@@ -138,7 +148,7 @@ struct RadioReport {
 
 struct Event {
     enum class Type { Rx, Tx, StateChanged, CommandRejected, SlotMissed, Finished, Radio,
-                      LogSaved, LogError, QrzUploaded, QrzError, FreeTextFinished };
+                      LogSaved, LogError, QrzUploaded, QrzError, FreeTextFinished, ReceiveReset, CommandApplied };
     Type type;
     Time utc{};
     Mode mode = Mode::FT8;
@@ -153,6 +163,7 @@ struct Event {
     std::optional<Message> tx;
     std::optional<Outcome> outcome;
     std::optional<Time> audio_start;
+    std::uint64_t request_id = 0;
     explicit Event(Type event_type) : type(event_type) {}
 };
 
@@ -172,6 +183,9 @@ public:
     Transceiver& operator=(const Transceiver&) = delete;
 
     // first_sample is the UTC index at the ADC, not the packet's arrival time.
+    // Flush queued audio and decodes when the upstream receiver changes.
+    // ReceiveReset echoes request_id before any decodes from newly submitted audio.
+    bool reset_receive(std::uint64_t request_id);
     bool submit_audio(std::int64_t first_sample, std::span<const Sample> samples);
     bool command(Command command);
     // Queue one type 0.0 message for the next available slot. Invalid or busy requests

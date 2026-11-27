@@ -87,7 +87,18 @@ void add_time(std::string& record, Time utc, std::string_view date_field, std::s
     field(record, time_field, time);
 }
 
-std::string adif_record(const Contact& qso, std::string_view own, std::string_view my_grid)
+void add_frequency(std::string& row, std::int64_t hz, std::string_view freq_tag, std::string_view band_tag)
+{
+    if (hz <= 0) return;
+    char mhz[32];
+    std::snprintf(mhz, sizeof(mhz), "%lld.%06lld", static_cast<long long>(hz / 1000000),
+                  static_cast<long long>(hz % 1000000));
+    field(row, freq_tag, mhz);
+    field(row, band_tag, adif_band(hz));
+}
+
+std::string adif_record(const Contact& qso, std::string_view own, std::string_view my_grid,
+                        std::string_view prop_mode, std::string_view sat_name)
 {
     std::string row;
     field(row, "CALL", qso.call);
@@ -96,13 +107,10 @@ std::string adif_record(const Contact& qso, std::string_view own, std::string_vi
     add_time(row, qso.end, "QSO_DATE_OFF", "TIME_OFF");
     field(row, "MODE", qso.mode == Mode::FT4 ? "MFSK" : "FT8");
     if (qso.mode == Mode::FT4) field(row, "SUBMODE", "FT4");
-    if (qso.dial_frequency_hz > 0) {
-        char mhz[32];
-        std::snprintf(mhz, sizeof(mhz), "%lld.%06lld", static_cast<long long>(qso.dial_frequency_hz / 1000000),
-                      static_cast<long long>(qso.dial_frequency_hz % 1000000));
-        field(row, "FREQ", mhz);
-        field(row, "BAND", adif_band(qso.dial_frequency_hz));
-    }
+    add_frequency(row, qso.dial_frequency_hz, "FREQ", "BAND");
+    add_frequency(row, qso.rx_dial_frequency_hz, "FREQ_RX", "BAND_RX");
+    field(row, "PROP_MODE", prop_mode);
+    field(row, "SAT_NAME", sat_name);
     field(row, "MY_GRIDSQUARE", my_grid);
     field(row, "GRIDSQUARE", qso.locator);
     field(row, "RST_SENT", qso.sent);
@@ -177,10 +185,12 @@ std::string_view adif_band(std::int64_t hz)
 }
 
 Logbook::Logbook(const Config& config, Time now, Notify notify_event, Upload upload)
-    : path_(std::filesystem::absolute(config.adif_log_path)), own_(config.callsign),
-      locator_(config.locator), qrz_key_(config.qrz_api_key), notify_(std::move(notify_event)),
+    : path_(config.adif_log_path.empty() ? config.adif_log_path : std::filesystem::absolute(config.adif_log_path)),
+      own_(config.callsign), locator_(config.locator), qrz_key_(config.qrz_api_key),
+      prop_mode_(config.prop_mode), sat_name_(config.sat_name), notify_(std::move(notify_event)),
       upload_(std::move(upload))
 {
+    if (path_.empty()) return;
     try {
         load(now);
     } catch (const std::exception& e) {
@@ -240,6 +250,7 @@ bool Logbook::worked_recently(const std::string& call, Time now) const
 void Logbook::record(Contact contact)
 {
     worked_[contact.call] = contact.end;
+    if (path_.empty()) return;
     {
         std::lock_guard lock(mutex_);
         pending_.push_back(std::move(contact));
@@ -270,7 +281,7 @@ void Logbook::run()
         }
         std::string row;
         try {
-            row = adif_record(contact, own_, locator_);
+            row = adif_record(contact, own_, locator_, prop_mode_, sat_name_);
             append_record(path_, row);
             notify(Event::Type::LogSaved, contact, "ADIF: " + contact.call + " logged");
         } catch (const std::exception& e) {

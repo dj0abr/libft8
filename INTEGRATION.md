@@ -11,7 +11,7 @@ Run `./prepare.sh` from the libft8 checkout if you need to install the build
 dependencies. `./build_ft8.sh` installs the library in `build/install/`.
 The installation includes `lib/libft8.so`, `include/libft8/libft8.hpp`,
 and the CMake package. The test GUI requires Qt. Rebuild C++ applications
-when upgrading to libft8 0.2.
+when upgrading to libft8 0.3, which uses SONAME 2.
 
 ```cmake
 cmake_minimum_required(VERSION 3.20)
@@ -49,7 +49,7 @@ int main()
 | RX and TX audio | 12,000 samples per second, mono, signed PCM16 represented as `std::int16_t` values in memory. The adapter resamples in both directions to match the sound card. |
 | Live RX | `submit_audio(ft8::sample_index(adc_utc), samples)`. `adc_utc` is the UTC capture time of the first sample. Each block contains 1 to 12,000 samples. The sample index continues across slots and gaps in the audio stream. |
 | Offline RX | `decode(mode, samples, options, slot_utc)`. The block starts at the UTC slot boundary. A slot contains 90,000 samples in FT4 or 180,000 in FT8. Shorter blocks are padded with zeros. |
-| Configuration | `ft8::Transceiver radio(ft8::Config::load("config.json"));` starts in receive mode. The JSON file must specify `callsign` and `locator`. The mode, RX search range, TX audio frequency, and PTT timings are optional. [Example configuration](config.example.json) |
+| Configuration | `ft8::Transceiver radio(ft8::Config::load("config.json"));` starts in receive mode. The JSON file must specify `callsign` and `locator`. Leave both empty for receive-only operation with the live decoder. FT TX requires both fields. The mode, RX search range, TX audio frequency, and PTT timings are optional. [Example configuration](config.example.json) |
 
 UTC timestamps use `ft8::Time` (`std::chrono::system_clock::time_point`).
 `sample_index()` and `sample_time()` convert between UTC and sample
@@ -64,7 +64,7 @@ clock to be synchronized to UTC.
 | `CallCQ`, `StartQso`, `Abort` | Call CQ, call a specific station, or abort the QSO. With automatic mode off, `CallCQ` sends once and returns to receive. Use `StartQso` to select a reply. Set `peer` or provide a `Decode` in `selected`. For older decodes, `StartQso` starts a fresh call in a slot opposite to the selected station's slot. |
 | `SetAuto` | Set `automatic` to `Off`, `CallCQ`, or `AnswerCQ`. `AnswerCQ` responds to CQs and direct calls to your callsign. |
 | `SetMode`, `SetTxFrequency` | Set `mode` or `tx_hz` to change the operating mode or TX audio frequency. Changing modes ends the current QSO. Change the audio frequency between QSOs. |
-| `SetDialFrequency` | Set `dial_frequency_hz` to the actual RF dial frequency in Hz for the next QSO. Use `0` if the frequency is unknown. |
+| `SetDialFrequency` | Set `dial_frequency_hz` to the actual RF dial frequency in Hz for the next QSO. Use `0` if the frequency is unknown. Optionally update `rx_dial_frequency_hz` in the same command. |
 | `set_ignore_qso_replies(bool)` | Enable or disable timeout testing. RX events remain visible. |
 | `take_events()` | Read RX, TX, state changes, QSO completion, and errors. A `Finished` event reports the result in `outcome`, such as `Timeout`. `CommandRejected`, `SlotMissed`, and `Radio` events provide information in `detail`. |
 | `take_events_with_timing()` | Drain the same events and read the latest TX timing snapshot. `audio_start` is the planned UTC audio start when `planned` is true, or the earliest possible start while waiting for a reply. The timing is absent during TX and when no transmission is pending. |
@@ -139,12 +139,19 @@ import, set the actual dial frequency in the JSON file, in the GUI, or with
 If you construct `Config` directly, relative paths are resolved from the
 working directory. [ADIF specification](https://adif.org/318/ADIF_318.htm)
 
+For satellite contacts, use the uplink as `dial_frequency_hz` and the downlink
+as `rx_dial_frequency_hz`. These frequencies and their bands are written as
+`FREQ`, `BAND`, `FREQ_RX` and `BAND_RX`. Both are captured when a QSO begins.
+Set `prop_mode` to `SAT` and `sat_name` to the ADIF satellite name, for example
+`QO-100`. The same record is used for the local log and QRZ upload.
+An empty `adif_log_path` disables file logging and QRZ.
+
 For CQ calls, `AutoMode::AnswerCQ` skips full callsigns that have a
 completed QSO in the same log within the past **72 hours**. This filter
 applies across bands and modes. libft8 reads existing ADIF entries on
 startup. Automatic operation still answers direct calls to your callsign
 within the 72-hour window. If there are several calls, it takes the first
-eligible one. Use `StartQso` to call a specific station manually.
+eligible one. Live CQ decodes with a resolved call carry the same decision in `worked_recently` when file logging is enabled. Use `StartQso` to call a specific station manually.
 
 When `qrz_api_key` contains a QRZ Logbook API key and the dial frequency
 falls within an ADIF band, libft8 uploads the entry over HTTPS after saving
@@ -162,6 +169,9 @@ upload fails, the entry remains in the ADIF log and can be imported later.
   `submit_audio()` copies the samples. The input queues have bounded
   capacity and return `false` when a submission is rejected. Submit from
   a worker thread if your audio callback must remain non-blocking.
+- Use `reset_receive(request_id)` at RF or stream discontinuities. The scheduler
+  publishes `ReceiveReset` with that ID before decoding new audio. Tagged commands
+  publish `CommandApplied` or `CommandRejected` with their request ID.
 - Use one consumer per queue. `take_events()` and `take_radio_actions()`
   drain their respective queues.
 - WSJT-X receiver state is shared within a process. Use separate processes

@@ -92,13 +92,15 @@ int progress(State state)
 struct Transceiver::Impl {
     Impl(Config cfg, ClockReader read_clock)
         : config(std::move(cfg)), clock(std::move(read_clock)), mode(config.mode), tx_hz(config.tx_hz),
-          dial_frequency_hz(config.dial_frequency_hz)
+          dial_frequency_hz(config.dial_frequency_hz), rx_dial_frequency_hz(config.rx_dial_frequency_hz)
     {
         config.validate();
-        auto cq = encode(mode, "CQ " + config.callsign + " " + config.locator.substr(0, 4),
-                         static_cast<float>(tx_hz), config.callsign);
-        if (cq.message.kind != Kind::CQ || cq.message.source != config.callsign)
-            throw std::invalid_argument("Callsign could not be encoded in a CQ");
+        if (!config.callsign.empty()) {
+            const auto cq = encode(mode, "CQ " + config.callsign + " " + config.locator.substr(0, 4),
+                                   static_cast<float>(tx_hz), config.callsign);
+            if (cq.message.kind != Kind::CQ || cq.message.source != config.callsign)
+                throw std::invalid_argument("Callsign could not be encoded in a CQ");
+        }
         logbook = std::make_unique<detail::Logbook>(config, clock().first,
             [this](Event event) { enqueue_event(std::move(event)); });
         publish(Event(Event::Type::StateChanged));
@@ -116,6 +118,7 @@ struct Transceiver::Impl {
     Mode mode;
     int tx_hz;
     std::int64_t dial_frequency_hz;
+    std::int64_t rx_dial_frequency_hz;
     bool armed = false;
     AutoMode automatic = AutoMode::Off;
     std::atomic<bool> ignore_qso_replies{false};
@@ -142,6 +145,7 @@ struct Transceiver::Impl {
     std::mutex io_mutex;
     std::condition_variable wake;
     std::deque<AudioBlock> audio_input;
+    std::optional<std::uint64_t> receive_reset;
     std::deque<Control> commands;
     std::deque<RadioReport> reports;
     std::deque<Result> results;
@@ -369,6 +373,7 @@ struct Transceiver::Impl {
         qso = Qso{State::CallingCQ, parity(mode, slot), {}, {}, tx_hz,
                   now + seconds(config.qso_timeout_seconds), {}, 0, false, false, {}};
         qso->contact.dial_frequency_hz = dial_frequency_hz;
+        qso->contact.rx_dial_frequency_hz = rx_dial_frequency_hz;
         send(State::CallingCQ, payload, slot);
     }
 
@@ -406,6 +411,7 @@ struct Transceiver::Impl {
         qso = Qso{State::WaitingForReport, active_parity, std::move(peer), rx_hz, frequency,
                   now + seconds(config.qso_timeout_seconds), {}, 0, false, false, {}};
         qso->contact.dial_frequency_hz = dial_frequency_hz;
+        qso->contact.rx_dial_frequency_hz = rx_dial_frequency_hz;
         if (selected && (selected->message.kind == Kind::CQ || selected->message.kind == Kind::Locator) &&
             detail::locator_valid(selected->message.value))
             qso->contact.locator = selected->message.value;
@@ -430,6 +436,8 @@ struct Transceiver::Impl {
         using Type = Command::Type;
         switch (cmd.type) {
         case Type::ArmTx:
+            if (config.callsign.empty())
+                throw std::runtime_error("Set a callsign and locator to enable TX");
             armed = true;
             break;
         case Type::DisarmTx:
@@ -454,9 +462,11 @@ struct Transceiver::Impl {
             tx_hz = cmd.tx_hz;
             break;
         case Type::SetDialFrequency:
-            if (cmd.dial_frequency_hz < 0) throw std::invalid_argument("Dial frequency must be non-negative");
+            if (cmd.dial_frequency_hz < 0 || cmd.rx_dial_frequency_hz.value_or(0) < 0)
+                throw std::invalid_argument("Dial frequencies must be non-negative");
             if (qso || scheduled) throw std::runtime_error("Dial frequency is locked during a QSO or transmission");
             dial_frequency_hz = cmd.dial_frequency_hz;
+            if (cmd.rx_dial_frequency_hz) rx_dial_frequency_hz = *cmd.rx_dial_frequency_hz;
             break;
         case Type::SetAuto:
             if (cmd.automatic != AutoMode::Off && !armed) throw std::runtime_error("Enable TX first");
@@ -515,6 +525,11 @@ struct Transceiver::Impl {
             decoded_slot = row.slot;
         }
         if (!seen.emplace(row.message.text, row.message.kind).second) return;
+        const auto& message = row.message;
+        const bool worked = message.kind == Kind::CQ && !message.source.empty() &&
+                            logbook->worked_recently(message.source, now);
+        if (message.kind == Kind::CQ && !message.source.empty() && !config.adif_log_path.empty())
+            row.worked_recently = worked;
         recent.push_back(row);
         if (recent.size() > 256) recent.pop_front();
         Event event(Event::Type::Rx);
@@ -523,7 +538,6 @@ struct Transceiver::Impl {
         event.rx = row;
         publish(std::move(event));
 
-        const auto& message = row.message;
         if (!armed || message.source.empty() || message.source == config.callsign ||
             !std::isfinite(row.frequency_hz) || row.frequency_hz < 100.f || row.frequency_hz > 5200.f ||
             (row.ap != 0 && row.quality < 0.17f)) return;
@@ -532,7 +546,7 @@ struct Transceiver::Impl {
         if (!qso) {
             if (mode == Mode::FT8 && now + reply_lead() > next + nominal_start(mode) + ft8_reply_delay) return;
             if (!scheduled && automatic == AutoMode::AnswerCQ && supported_peer(message.source) &&
-                (is_direct_call(message) || (message.kind == Kind::CQ && !logbook->worked_recently(message.source, now))))
+                (is_direct_call(message) || (message.kind == Kind::CQ && !worked)))
                 start_qso(message.source, row, std::nullopt, now);
             return;
         }
@@ -886,6 +900,7 @@ struct Transceiver::Impl {
         auto [last_wall, last_steady] = clock();
         while (!stopping.load()) {
             std::deque<AudioBlock> audio;
+            std::optional<std::uint64_t> reset;
             std::deque<Control> incoming;
             std::deque<RadioReport> radio;
             std::deque<Result> decoded;
@@ -893,9 +908,10 @@ struct Transceiver::Impl {
                 std::unique_lock lock(io_mutex);
                 wake.wait_for(lock, tick_period, [&] {
                     return stopping.load() || !audio_input.empty() || !commands.empty() ||
-                           !reports.empty() || !results.empty();
+                           receive_reset || !reports.empty() || !results.empty();
                 });
                 audio.swap(audio_input);
+                reset = std::exchange(receive_reset, std::nullopt);
                 incoming.swap(commands);
                 radio.swap(reports);
                 decoded.swap(results);
@@ -912,12 +928,28 @@ struct Transceiver::Impl {
             last_wall = now;
             last_steady = monotonic;
 
+            if (reset) {
+                flush_rx();
+                Event event(Event::Type::ReceiveReset);
+                event.request_id = *reset;
+                publish(std::move(event));
+            }
             for (auto& cmd : incoming) {
+                auto* command = std::get_if<Command>(&cmd);
+                const auto id = command ? command->request_id : 0;
                 try {
-                    if (auto* command = std::get_if<Command>(&cmd)) apply(std::move(*command), now);
+                    if (command) apply(std::move(*command), now);
                     else start_free_text(std::get<std::string>(cmd), now);
+                    if (id) {
+                        Event event(Event::Type::CommandApplied);
+                        event.request_id = id;
+                        publish(std::move(event));
+                    }
                 } catch (const std::exception& e) {
-                    note(Event::Type::CommandRejected, e.what());
+                    Event event(Event::Type::CommandRejected);
+                    event.request_id = id;
+                    event.detail = e.what();
+                    publish(std::move(event));
                 }
             }
             for (const auto& report : radio) on_report(report);
@@ -954,6 +986,16 @@ Transceiver::Transceiver(Config config)
 Transceiver::Transceiver(Config config, ClockReader clock)
     : impl_(std::make_unique<Impl>(std::move(config), std::move(clock))) {}
 Transceiver::~Transceiver() = default;
+
+bool Transceiver::reset_receive(std::uint64_t request_id)
+{
+    std::lock_guard lock(impl_->io_mutex);
+    if (impl_->stopping.load()) return false;
+    impl_->audio_input.clear();
+    impl_->receive_reset = request_id;
+    impl_->wake.notify_one();
+    return true;
+}
 
 bool Transceiver::submit_audio(std::int64_t first, std::span<const Sample> samples)
 {

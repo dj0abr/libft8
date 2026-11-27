@@ -55,7 +55,7 @@ struct Replay {
 
     explicit Replay(ft8::Mode requested, std::string own = "K1ABC",
                     std::filesystem::path log = {}, ft8::Time start = ft8::Time(12h),
-                    milliseconds ptt_lead = 120ms)
+                    milliseconds ptt_lead = 120ms, bool satellite = false)
         : clock{.origin = start}, mode(requested), period(ft8::slot_duration(mode)),
           nominal(mode == ft8::Mode::FT4 ? 300ms : 500ms),
           late(mode == ft8::Mode::FT4 ? 100ms : 180ms), lead(ptt_lead)
@@ -67,6 +67,11 @@ struct Replay {
         config.decode = {600, 2600, 2};
         config.ptt_lead_ms = static_cast<int>(lead.count());
         config.dial_frequency_hz = 14074000;
+        if (satellite) {
+            config.prop_mode = "SAT";
+            config.sat_name = "QO-100";
+            config.rx_dial_frequency_hz = 10489540000;
+        }
         config.adif_log_path = log.empty() ? temp.path / "qso.adi" : std::move(log);
         engine = clock.make(config);
     }
@@ -569,7 +574,11 @@ void logged_auto_reply(ft8::Mode mode)
     TempDirectory temp;
     const auto path = temp.path / "shared.adi";
     {
-        Replay run(mode, "K1ABC", path);
+        Replay run(mode, "K1ABC", path, ft8::Time(12h), 120ms, true);
+        ft8::Command dial{Type::SetDialFrequency};
+        dial.dial_frequency_hz = 2400040000;
+        dial.rx_dial_frequency_hz = 10489541000;
+        check(run.engine->command(dial), "set QO-100 uplink and downlink");
         enable(run);
         run.rx(0, "CQ W9XYZ EN50");
         run.tx(1, ft8::Kind::Locator);
@@ -582,11 +591,13 @@ void logged_auto_reply(ft8::Mode mode)
         std::ifstream input(path);
         const std::string adif{std::istreambuf_iterator<char>(input), {}};
         check(adif.find("<CALL:5>W9XYZ") != std::string::npos &&
-              adif.find("<FREQ:9>14.074000<BAND:3>20m") != std::string::npos &&
+              adif.find("<FREQ:11>2400.040000<BAND:4>13cm<FREQ_RX:12>10489.541000<BAND_RX:3>3cm") != std::string::npos &&
+              adif.find("<PROP_MODE:3>SAT<SAT_NAME:6>QO-100") != std::string::npos &&
               adif.find("<GRIDSQUARE:4>EN50") != std::string::npos &&
               adif.find("<RST_RCVD:3>-10") != std::string::npos, "ADIF lacks actual QSO data");
 
-        check(run.rx(6, "CQ W9XYZ EN50", "CQ W6LAA DM04").message.source == "W9XYZ", "Worked call must be decoded first in the test");
+        const auto recent = run.rx(6, "CQ W9XYZ EN50", "CQ W6LAA DM04");
+        check(recent.message.source == "W9XYZ" && recent.worked_recently == true, "Recent CQ must be marked");
         check(run.tx(7, ft8::Kind::Locator).destination == "W6LAA", "Must skip the recent call within the same slot");
     }
     {

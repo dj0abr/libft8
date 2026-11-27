@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(libft8 VERSION 0.2.1 LANGUAGES CXX Fortran)
+project(libft8 VERSION 0.3.1 LANGUAGES CXX Fortran)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -28,7 +28,7 @@ target_link_libraries(wsjtx_codec PUBLIC PkgConfig::FFTW)
 
 add_library(libft8 SHARED src/codec.cpp src/message.cpp src/engine.cpp src/logbook.cpp src/qrz.cpp)
 add_library(libft8::libft8 ALIAS libft8)
-set_target_properties(libft8 PROPERTIES OUTPUT_NAME ft8 VERSION ${PROJECT_VERSION} SOVERSION 1)
+set_target_properties(libft8 PROPERTIES OUTPUT_NAME ft8 VERSION ${PROJECT_VERSION} SOVERSION 2)
 target_compile_features(libft8 PUBLIC cxx_std_20)
 target_include_directories(libft8 PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
