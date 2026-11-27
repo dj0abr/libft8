@@ -784,12 +784,51 @@ void timeout()
     check(idle.state == ft8::State::Receiving && idle.armed,
           "Disabling automatic CQ must stop a pending retry and preserve TX authorization");
 }
+
+void cq_timing(ft8::Mode mode)
+{
+    Replay run(mode);
+    const auto await_timing = [&](std::optional<ft8::TxTiming> expected, const char* description) {
+        const auto deadline = steady_clock::now() + 2s;
+        do {
+            auto [pending, timing] = run.engine->take_events_with_timing();
+            for (auto& event : pending) {
+                check(event.type != EventType::Radio && event.type != EventType::CommandRejected,
+                      event.detail);
+                run.events.push_back(std::move(event));
+            }
+            if (timing == expected) return;
+            std::this_thread::sleep_for(2ms);
+        } while (steady_clock::now() < deadline);
+        throw std::runtime_error(description);
+    };
+
+    run.arm();
+    await_timing(std::nullopt, "No TX timing when armed and idle");
+    run.set_auto(ft8::AutoMode::CallCQ);
+    await_timing(ft8::TxTiming{run.slot(0) + run.nominal, true}, "Initial CQ is planned");
+    const auto tx = run.await_tx(0, ft8::Kind::CQ);
+    await_timing(ft8::TxTiming{tx.audio_start, true}, "Handoff preserves the planned audio start");
+    run.start_tx(tx);
+    await_timing(std::nullopt, "No countdown while on air");
+    run.finish_tx(tx);
+    await_timing(ft8::TxTiming{run.slot(2) + run.nominal, false}, "Earliest CQ retry while decoding");
+
+    const bool ft8 = mode == ft8::Mode::FT8;
+    run.clock.advance(run.slot(2) + (ft8 ? 1120ms : run.nominal + run.late - run.lead - 10ms));
+    await_timing(ft8::TxTiming{run.slot(ft8 ? 4 : 2) + run.nominal, true},
+                 "Planned CQ retry follows the scheduler after the decode deadline");
+    run.cmd(Type::Abort);
+    run.finished(ft8::Outcome::Aborted);
+    await_timing(std::nullopt, "Abort clears the countdown");
+}
 } // namespace
 
 int main()
 try {
     for (auto mode : {ft8::Mode::FT4, ft8::Mode::FT8}) {
         manual_cq(mode);
+        cq_timing(mode);
         calling(mode, false);
         calling(mode, true);
         answering(mode);

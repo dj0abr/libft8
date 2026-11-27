@@ -67,6 +67,7 @@ clock to be synchronized to UTC.
 | `SetDialFrequency` | Set `dial_frequency_hz` to the actual RF dial frequency in Hz for the next QSO. Use `0` if the frequency is unknown. |
 | `set_ignore_qso_replies(bool)` | Enable or disable timeout testing. RX events remain visible. |
 | `take_events()` | Read RX, TX, state changes, QSO completion, and errors. A `Finished` event reports the result in `outcome`, such as `Timeout`. `CommandRejected`, `SlotMissed`, and `Radio` events provide information in `detail`. |
+| `take_events_with_timing()` | Drain the same events and read the latest TX timing snapshot. `audio_start` is the planned UTC audio start when `planned` is true, or the earliest possible start while waiting for a reply. The timing is absent during TX and when no transmission is pending. |
 
 `command()` returns `true` when it queues a command. Read the events to
 determine the result.

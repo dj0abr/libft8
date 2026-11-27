@@ -156,6 +156,12 @@ struct Event {
     explicit Event(Type event_type) : type(event_type) {}
 };
 
+struct TxTiming {
+    Time audio_start;
+    bool planned;
+    bool operator==(const TxTiming&) const = default;
+};
+
 // Thread-safe in-process transport: any producer can submit commands and RX
 // blocks. One radio consumer and one UI/event consumer drain their queues.
 class Transceiver {
@@ -176,6 +182,8 @@ public:
     bool report_radio(RadioReport report);
     std::vector<RadioAction> take_radio_actions();
     std::vector<Event> take_events();
+    // Also read the latest planned or earliest possible TX audio start.
+    std::pair<std::vector<Event>, std::optional<TxTiming>> take_events_with_timing();
 
     // Quiesce the scheduler, then drain the remaining Cancel action before
     // destroying the radio adapter. The adapter separately honors ptt_deadline.

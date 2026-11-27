@@ -147,6 +147,7 @@ struct Transceiver::Impl {
     std::deque<Result> results;
     std::deque<Event> events;
     std::vector<RadioAction> actions;
+    std::optional<TxTiming> tx_timing;
 
     std::mutex jobs_mutex;
     std::condition_variable job_ready;
@@ -219,6 +220,20 @@ struct Transceiver::Impl {
         scheduled.reset();
         handed_off = false;
         audio_started = false;
+    }
+
+    void update_tx_timing()
+    {
+        std::optional<TxTiming> timing;
+        if (scheduled) {
+            if (!audio_started) timing = TxTiming{scheduled->audio_start, true};
+        } else if (qso && qso->waiting && qso->state != State::Closing) {
+            timing = TxTiming{qso->last_sent + 2 * slot_duration(mode) + nominal_start(mode), false};
+        }
+        // The scheduler is the sole writer. Lock only to publish a new value.
+        if (timing == tx_timing) return;
+        std::lock_guard lock(io_mutex);
+        tx_timing = timing;
     }
 
     void finish(Outcome outcome, std::string reason)
@@ -924,10 +939,12 @@ struct Transceiver::Impl {
             } catch (const std::exception& e) {
                 radio_failure(e.what());
             }
+            update_tx_timing();
         }
         armed = false;
         automatic = AutoMode::Off;
         finish(Outcome::Aborted, "Transceiver stopped");
+        update_tx_timing();
     }
 };
 
@@ -985,11 +1002,16 @@ std::vector<RadioAction> Transceiver::take_radio_actions()
 
 std::vector<Event> Transceiver::take_events()
 {
+    return take_events_with_timing().first;
+}
+
+std::pair<std::vector<Event>, std::optional<TxTiming>> Transceiver::take_events_with_timing()
+{
     std::lock_guard lock(impl_->io_mutex);
     std::vector<Event> output(std::make_move_iterator(impl_->events.begin()),
                               std::make_move_iterator(impl_->events.end()));
     impl_->events.clear();
-    return output;
+    return {std::move(output), impl_->tx_timing};
 }
 
 void Transceiver::stop() { impl_->stop(); }
