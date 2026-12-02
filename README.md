@@ -1,11 +1,11 @@
 # libft8
 
-libft8 is a C++20 library for FT4 and FT8 on Linux. It takes UTC-aligned
-mono audio at 12,000 samples per second, decodes and encodes WSJT-X-compatible
-messages, and handles standard QSOs in both roles. The Qt test application
+libft8 is a C++20 library for FT4 and FT8 on Linux and Windows. It takes
+UTC-aligned mono audio at 12,000 samples per second, decodes and encodes
+WSJT-X-compatible messages, and handles standard QSOs in both roles. The Qt test application
 connects to a sound card and supports optional serial PTT.
 
-## Build and run
+## Build and run on Linux
 
 ```bash
 git clone https://github.com/dj0abr/libft8.git
@@ -70,6 +70,25 @@ next transmit slot. Messages can contain up to 13 characters drawn from
 `A–Z`, `0–9`, spaces, and `+ - . / ?`. **Einmal senden** (Send once)
 schedules a single transmission. This control is disabled during a QSO.
 [Sending free text through the C++ API](INTEGRATION.md#send-free-text)
+
+## Build the library on Windows
+
+Use the MSYS2 **UCRT64** shell and install the dependencies from that environment.
+
+```sh
+pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,gcc-fortran,cmake,ninja,pkgconf,fftw,curl,boost,nlohmann-json}
+./build_ft8.sh
+```
+
+The script builds and tests the library, then installs the DLL in
+`build/windows/install/bin` and the import library and CMake package in
+`build/windows/install/lib`. Use the same UCRT64 toolchain for consuming
+applications. For a build from a different shell or a deployed executable,
+put the libft8 DLL and its runtime dependencies on `PATH` or next to
+the executable. Inside UCRT64, the dependency DLLs are already on `PATH`.
+
+The library tests include FT4 and FT8 audio fixtures. The separate Qt5
+sound-card and serial PTT demo uses Linux APIs.
 
 ## Integrate with a C++ project
 

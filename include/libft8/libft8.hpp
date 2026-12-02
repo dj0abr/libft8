@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
+#include <libft8/export.hpp>
+
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -26,10 +28,10 @@ enum class State { Receiving, CallingCQ, WaitingForReport, WaitingForRogerReport
                    WaitingForAcknowledgment, Closing, SendingFreeText };
 enum class Outcome { Completed, Aborted, Timeout, RadioError, ClockChanged };
 
-std::chrono::milliseconds slot_duration(Mode mode);
-Time slot_start(Mode mode, Time utc);
-std::int64_t sample_index(Time utc);
-Time sample_time(std::int64_t index);
+LIBFT8_EXPORT std::chrono::milliseconds slot_duration(Mode mode);
+LIBFT8_EXPORT Time slot_start(Mode mode, Time utc);
+LIBFT8_EXPORT std::int64_t sample_index(Time utc);
+LIBFT8_EXPORT Time sample_time(std::int64_t index);
 
 struct Message {
     // Text retains angle brackets around hashed calls. An unresolved call has an empty structured field.
@@ -39,7 +41,7 @@ struct Message {
     Kind kind = Kind::Text;
     std::string value;
 };
-Message parse_message(std::string_view text);
+LIBFT8_EXPORT Message parse_message(std::string_view text);
 
 struct Decode {
     Time slot{};
@@ -66,7 +68,7 @@ struct DecodeOptions {
     int depth = 2;
 };
 
-struct Config {
+struct LIBFT8_EXPORT Config {
     // Leave callsign and locator empty for receive-only operation.
     std::string callsign;
     std::string locator;
@@ -93,10 +95,10 @@ struct Config {
 
 // The audio begins at the UTC slot boundary. Short samples are zero-padded.
 // Offline decoding shares the RX codec with live decoding.
-std::vector<Decode> decode(Mode mode, std::span<const Sample> pcm,
+LIBFT8_EXPORT std::vector<Decode> decode(Mode mode, std::span<const Sample> pcm,
                            DecodeOptions options = {}, Time utc = {});
 // Formats plain structured messages with one nonstandard call. Use angle brackets to choose the hashed call explicitly.
-Encoded encode(Mode mode, std::string_view text, float frequency_hz = 1500,
+LIBFT8_EXPORT Encoded encode(Mode mode, std::string_view text, float frequency_hz = 1500,
                std::string_view own = {}, std::string_view peer = {});
 
 struct Command {
@@ -130,7 +132,7 @@ struct Playback {
 
 // Apply this to the estimated DAC time of the first sample. An expired plan
 // must be rejected. At a late start, skip the returned prefix.
-std::optional<std::size_t> playback_offset(const Playback& tx, Time first_audio);
+LIBFT8_EXPORT std::optional<std::size_t> playback_offset(const Playback& tx, Time first_audio);
 
 struct RadioAction {
     enum class Type { Transmit, Cancel };
@@ -175,7 +177,7 @@ struct TxTiming {
 
 // Thread-safe in-process transport: any producer can submit commands and RX
 // blocks. One radio consumer and one UI/event consumer drain their queues.
-class Transceiver {
+class LIBFT8_EXPORT Transceiver {
 public:
     explicit Transceiver(Config config);
     ~Transceiver();

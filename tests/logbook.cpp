@@ -96,6 +96,41 @@ void check_adif_and_qrz(const std::filesystem::path& directory)
     check(uploads == 2 && events.back().type == Type::LogError, "ADIF failure must be shown before any network request");
 }
 
+void check_concurrent_writers(const std::filesystem::path& directory)
+{
+    const auto json = directory / "shared.json";
+    std::ofstream(json) << R"({"callsign":"K1ABC","locator":"FN42","adif_log_path":"\u00d6 log.adi"})";
+    const auto config = ft8::Config::load(json);
+    check(config.adif_log_path == directory / std::filesystem::path(u8"\u00d6 log.adi"),
+          "ADIF path must retain Unicode from JSON");
+
+    const ft8::Time now = sys_days(2026y / November / 26d) + 1h;
+    std::vector<ft8::Event> first_events, second_events;
+    Logbook first(config, now, [&](ft8::Event event) { first_events.push_back(std::move(event)); });
+    Logbook second(config, now, [&](ft8::Event event) { second_events.push_back(std::move(event)); });
+    const Contact one{"W9XYZ", "EN50", "-09", "-12", now, now, ft8::Mode::FT4, 14080000};
+    auto two = one;
+    two.call = "K2XYZ";
+    for (int i = 0; i < 4; ++i) {
+        first.record(one);
+        second.record(two);
+    }
+    first.stop();
+    second.stop();
+
+    for (const auto* events : {&first_events, &second_events}) {
+        check(events->size() == 4 && std::all_of(events->begin(), events->end(), [](const auto& event) {
+            return event.type == Type::LogSaved;
+        }), "Concurrent ADIF writes must all succeed");
+    }
+    const auto log = read(config.adif_log_path);
+    check(log.find("<EOH>") != std::string::npos && log.find("<EOH>") == log.rfind("<EOH>"),
+          "Concurrent writers must create only one ADIF header");
+    std::size_t count = 0;
+    for (auto pos = log.find("<EOR>"); pos != std::string::npos; pos = log.find("<EOR>", pos + 5)) ++count;
+    check(count == 8, "Concurrent writers must retain every ADIF record");
+}
+
 void check_import(const std::filesystem::path& directory)
 {
     ft8::Config config;
@@ -123,6 +158,7 @@ try {
           "Default ADIF path or blank key handling is wrong");
     check_adif_and_qrz(directory.path);
     check_import(directory.path);
+    check_concurrent_writers(directory.path);
     check(ft8::detail::qrz_form("mock&key", "<CALL:5>W9XYZ<EOR>") ==
           "KEY=mock%26key&ACTION=INSERT&ADIF=%3CCALL%3A5%3EW9XYZ%3CEOR%3E", "Wrong QRZ form data");
     std::cout << "ADIF fields, import, 72-hour window and simulated QRZ uploads passed\n";

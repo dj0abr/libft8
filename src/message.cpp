@@ -198,7 +198,10 @@ Config Config::load(const std::filesystem::path& path)
     value.ft4_late_ms = json.value("ft4_late_ms", value.ft4_late_ms);
     value.qso_timeout_seconds = json.value("qso_timeout_seconds", value.qso_timeout_seconds);
     value.use_ap = json.value("use_ap", value.use_ap);
-    value.adif_log_path = json.value("adif_log_path", value.adif_log_path.string());
+    if (const auto log_path = json.find("adif_log_path"); log_path != json.end()) {
+        const auto utf8 = log_path->get<std::string>();
+        value.adif_log_path = std::filesystem::path(std::u8string(utf8.begin(), utf8.end()));
+    }
     value.dial_frequency_hz = json.value("dial_frequency_hz", value.dial_frequency_hz);
     value.rx_dial_frequency_hz = json.value("rx_dial_frequency_hz", value.rx_dial_frequency_hz);
     value.prop_mode = detail::canonical(json.value("prop_mode", std::string{}));

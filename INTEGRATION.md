@@ -1,11 +1,14 @@
 # Integrating libft8 into a C++ application
 
-`libft8` is a C++20 library for FT4 and FT8 on Linux. Use `encode()` to
+`libft8` is a C++20 library for FT4 and FT8 on Linux and Windows. Use `encode()` to
 encode a message and `decode()` to decode a receive slot. `Transceiver`
 adds slot scheduling, PTT requests, and automatic QSO sequencing. The
 application provides the radio adapter.
 
 ## Installation and CMake
+
+On Windows, build libft8 and the consuming application with the same MSYS2 UCRT64 toolchain.
+See the [Windows build instructions](README.md#build-the-library-on-windows).
 
 Run `./prepare.sh` from the libft8 checkout if you need to install the build
 dependencies. `./build_ft8.sh` installs the library in `build/install/`.

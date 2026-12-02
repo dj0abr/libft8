@@ -9,10 +9,14 @@
 #include <stdexcept>
 #include <system_error>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 namespace ft8::detail {
 namespace {
@@ -118,6 +122,62 @@ std::string adif_record(const Contact& qso, std::string_view own, std::string_vi
     return row + "<EOR>";
 }
 
+std::string append_data(bool empty, const std::string& row)
+{
+    std::string data;
+    if (empty) {
+        data = "libft8 QSO log\n<ADIF_VER:5>3.1.8<PROGRAMID:6>libft8";
+        field(data, "PROGRAMVERSION", LIBFT8_VERSION);
+        data += "<EOH>\n";
+    } else {
+        data += '\n';
+    }
+    data += row + '\n';
+    return data;
+}
+
+#ifdef _WIN32
+struct LogFile {
+    HANDLE handle;
+    ~LogFile() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
+};
+
+void append_record(const std::filesystem::path& path, const std::string& row)
+{
+    LogFile file{CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    if (file.handle == INVALID_HANDLE_VALUE)
+        throw std::system_error(GetLastError(), std::system_category(), "Opening ADIF log");
+
+    // Serialize libft8 writers using a byte beyond EOF so readers can keep reading.
+    OVERLAPPED region{};
+    region.Offset = MAXDWORD - 1;
+    region.OffsetHigh = 0x7fffffff;
+    if (!LockFileEx(file.handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &region))
+        throw std::system_error(GetLastError(), std::system_category(), "Locking ADIF log");
+
+    LARGE_INTEGER zero{}, original_size{};
+    if (!SetFilePointerEx(file.handle, zero, &original_size, FILE_END))
+        throw std::system_error(GetLastError(), std::system_category(), "Checking ADIF log");
+
+    const auto data = append_data(original_size.QuadPart == 0, row);
+    const auto rollback = [&](DWORD error, const char* operation) {
+        if (!SetFilePointerEx(file.handle, original_size, nullptr, FILE_BEGIN) || !SetEndOfFile(file.handle))
+            throw std::system_error(GetLastError(), std::system_category(), "Restoring ADIF log after write failure");
+        throw std::system_error(error, std::system_category(), operation);
+    };
+    std::size_t offset = 0;
+    while (offset < data.size()) {
+        const auto size = static_cast<DWORD>(std::min(data.size() - offset, std::size_t{MAXDWORD}));
+        DWORD written = 0;
+        if (!WriteFile(file.handle, data.data() + offset, size, &written, nullptr))
+            rollback(GetLastError(), "Writing ADIF log");
+        if (written == 0) rollback(ERROR_WRITE_FAULT, "Writing ADIF log");
+        offset += written;
+    }
+    if (!FlushFileBuffers(file.handle)) rollback(GetLastError(), "Syncing ADIF log");
+}
+#else
 struct LogFile {
     int fd;
     ~LogFile() { if (fd >= 0) ::close(fd); }
@@ -133,15 +193,7 @@ void append_record(const std::filesystem::path& path, const std::string& row)
 
     struct stat info{};
     if (::fstat(file.fd, &info) < 0) throw std::system_error(errno, std::generic_category(), "Checking ADIF log");
-    std::string data;
-    if (info.st_size == 0) {
-        data = "libft8 QSO log\n<ADIF_VER:5>3.1.8<PROGRAMID:6>libft8";
-        field(data, "PROGRAMVERSION", LIBFT8_VERSION);
-        data += "<EOH>\n";
-    } else {
-        data += '\n';
-    }
-    data += row + '\n';
+    const auto data = append_data(info.st_size == 0, row);
     const auto rollback = [&](int error, const char* operation) {
         int truncated;
         do { truncated = ::ftruncate(file.fd, info.st_size); } while (truncated < 0 && errno == EINTR);
@@ -159,6 +211,7 @@ void append_record(const std::filesystem::path& path, const std::string& row)
     do { synced = ::fdatasync(file.fd); } while (synced < 0 && errno == EINTR);
     if (synced < 0) rollback(errno, "Syncing ADIF log");
 }
+#endif
 } // namespace
 
 std::string_view adif_band(std::int64_t hz)
